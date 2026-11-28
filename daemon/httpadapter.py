@@ -27,6 +27,7 @@ from .dictionary import CaseInsensitiveDict
 import asyncio
 import inspect
 import time
+import json
 
 # Import streaprous raw connection functions
 from streaprous_socket.streaprous_raw_connection import (
@@ -99,6 +100,62 @@ class HttpAdapter:
         #: raw socket for streaprous communication
         self.raw_socket = None
 
+    def read_full_http(self, read_fn):
+        """Read one complete HTTP message from a TCP byte stream."""
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = read_fn()
+            if not chunk:
+                return buf
+            buf += chunk
+
+        head, body = buf.split(b"\r\n\r\n", 1)
+        content_len = 0
+        for line in head.decode("utf-8", errors="ignore").split("\r\n"):
+            if line.lower().startswith("content-length:"):
+                try:
+                    content_len = int(line.split(":", 1)[1].strip())
+                except ValueError:
+                    content_len = 0
+
+        while len(body) < content_len:
+            chunk = read_fn()
+            if not chunk:
+                break
+            body += chunk
+
+        return head + b"\r\n\r\n" + body
+
+    def call_app_hook(self, req):
+        """Invoke matched StreapRous route handler and wrap into HTTP/1.1 bytes."""
+        if inspect.iscoroutinefunction(req.hook):
+            result = asyncio.run(req.hook(headers=req.headers, body=req.body))
+        else:
+            result = req.hook(headers=req.headers, body=req.body)
+
+        if isinstance(result, dict):
+            body = json.dumps(result).encode("utf-8")
+            ctype = "application/json"
+        elif isinstance(result, str):
+            body = result.encode("utf-8")
+            ctype = "text/html; charset=utf-8" if body.lstrip().startswith(b"<") else "application/json"
+        elif isinstance(result, bytes):
+            body = result
+            ctype = "text/html; charset=utf-8" if body.lstrip().startswith(b"<") else "application/json"
+        else:
+            body = str(result).encode("utf-8")
+            ctype = "text/plain"
+
+        header = (
+            "HTTP/1.1 200 OK\r\n"
+            f"Content-Type: {ctype}\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Cache-Control: no-cache\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode("utf-8")
+        return header + body
+    
     def handle_client(self, conn, addr, routes):
         """
         Handle an incoming client connection.
@@ -122,7 +179,13 @@ class HttpAdapter:
         resp = self.response
 
         # Handle the request
-        msg = conn.recv(1024).decode()
+        # msg = conn.recv(1024).decode()
+        # req.prepare(msg, routes)
+        raw = self.read_full_http(lambda: conn.recv(4096))
+        if not raw:
+            conn.close()
+            return
+        msg = raw.decode()
         req.prepare(msg, routes)
         print("[HttpAdapter] Invoke handle_client connection {}".format(addr))
 
@@ -130,10 +193,7 @@ class HttpAdapter:
         response = b""
         try:
             if req.hook:
-                #
-                # TODO: handle for App hook here
-                #
-                response = b""
+                response = self.call_app_hook(req)
             else:
                 # Build response
                 response = resp.build_response(req)
@@ -165,7 +225,8 @@ class HttpAdapter:
         print("[HttpAdapter] Invoke handle_client_raw for {}:{}".format(conn_info.client_ip, conn_info.client_port))
 
         # Receive data using streaprous raw connection
-        data = run_conn_recv(raw_socket, conn_info)
+        # data = run_conn_recv(raw_socket, conn_info)
+        data = self.read_full_http(lambda: run_conn_recv(raw_socket, conn_info))
         
         if not data:
             print("[HttpAdapter] No data received or connection closed")
@@ -180,7 +241,7 @@ class HttpAdapter:
             #
             # TODO: handle for App hook here
             #
-            response = ""
+            response = self.call_app_hook(req)
         else:
             # Build response - returns bytes
             response = resp.build_response(req)

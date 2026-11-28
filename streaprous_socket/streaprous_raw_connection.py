@@ -819,7 +819,9 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                                 client_seq=next_ack,
                                 last_activity=time.time()
                             )
-                        
+                    #out of order/duplicate: continue to wait for missing data, do not return yet
+                    if not data_return:
+                        continue
                     # Return the received payload
                     return data_return
 
