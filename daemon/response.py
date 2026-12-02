@@ -243,6 +243,9 @@ class Response():
         # Build HTTP response header string
         status_line = "HTTP/1.1 200 OK\r\n"
         header_lines = []
+        for key, value in self.headers.items():
+            if key not in headers:
+                headers[key] = value
         for key, value in headers.items():
             header_lines.append("{}: {}".format(key, value))
         header_str = status_line + "\r\n".join(header_lines) + "\r\n\r\n"

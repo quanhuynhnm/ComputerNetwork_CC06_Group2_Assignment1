@@ -34,7 +34,27 @@ from streaprous_socket.streaprous_raw_connection import (
     run_conn_send,
     close_connection
 )
+def _recv_full_http_raw(sock, conn_info) -> bytes:
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = run_conn_recv(sock, conn_info)
+        if not chunk:
+            return buf
+        buf += chunk
 
+    head, body = buf.split(b"\r\n\r\n", 1)
+    content_len = 0
+    for line in head.decode("utf-8", errors="ignore").split("\r\n"):
+        if line.lower().startswith("content-length:"):
+            content_len = int(line.split(":", 1)[1].strip() or 0)
+
+    while len(body) < content_len:
+        chunk = run_conn_recv(sock, conn_info)
+        if not chunk:
+            break
+        body += chunk
+
+    return head + b"\r\n\r\n" + body
 class HttpAdapter:
     """
     A mutable :class:`HTTP adapter <HTTP adapter>` for managing client connections
@@ -165,8 +185,9 @@ class HttpAdapter:
         print("[HttpAdapter] Invoke handle_client_raw for {}:{}".format(conn_info.client_ip, conn_info.client_port))
 
         # Receive data using streaprous raw connection
-        data = run_conn_recv(raw_socket, conn_info)
         
+        # data = run_conn_recv(raw_socket, conn_info)
+        data = _recv_full_http_raw(raw_socket, conn_info)
         if not data:
             print("[HttpAdapter] No data received or connection closed")
             return
@@ -180,7 +201,41 @@ class HttpAdapter:
             #
             # TODO: handle for App hook here
             #
-            response = ""
+            content = req.hook(req.headers, req.body)
+            if inspect.isawaitable(content):
+                content = asyncio.run(content)
+
+            status_code = 200
+            extra_headers = {}
+            if isinstance(content, tuple):
+                if len(content) == 2:
+                    status_code, content = content
+                elif len(content) == 3:
+                    status_code, extra_headers, content = content
+
+            if isinstance(content, str):
+                content = content.encode("utf-8")
+            resp._content = content
+            resp.headers["Content-Type"] = "application/json"
+            resp.headers["Access-Control-Allow-Origin"] = "*"
+            if isinstance(extra_headers, dict):
+                resp.headers.update(extra_headers)
+            header_bytes = resp.build_response_header(req)
+            if status_code != 200:
+                reason_map = {
+                    400: "Bad Request",
+                    401: "Unauthorized",
+                    404: "Not Found",
+                    500: "Internal Server Error",
+                }
+                reason = reason_map.get(status_code, "Error")
+                header_bytes = header_bytes.replace(
+                    b"HTTP/1.1 200 OK",
+                    f"HTTP/1.1 {status_code} {reason}".encode("utf-8"),
+                    1,
+                )
+            response = header_bytes + content
+            # response = ""
         else:
             # Build response - returns bytes
             response = resp.build_response(req)
@@ -190,15 +245,16 @@ class HttpAdapter:
         print(f"[HttpAdapter] HTTP Response ({len(response)} bytes): {response[:200]}")
         #
         # TODO run_conn_send packet
+        # run_conn_send(..)
         run_conn_send(raw_socket, conn_info, response)
-        
         # Wait longer to ensure response is transmitted, client processes it, and sends ACK
         import time
-        time.sleep(5.0)
+        time.sleep(0.1)
         
         # Close connection with FIN packet
         #
         # TODO run_conn_send packet
+        # close_connection(...)
         close_connection(raw_socket, conn_info)
 
     async def handle_client_coroutine(self, reader, writer):
@@ -374,3 +430,4 @@ class HttpAdapter:
             headers["Proxy-Authorization"] = (username, password)
 
         return headers
+    
