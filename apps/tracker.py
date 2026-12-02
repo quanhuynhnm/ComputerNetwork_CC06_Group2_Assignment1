@@ -10,7 +10,7 @@ app = StreapRous()
 state_lock = threading.Lock()
 USERS = {"alice": "123", "bob": "123", "charlie": "123"}
 SESSIONS = {}
-SESSION_TIME = 30
+SESSION_TIME = 300
 active_peers = {}
 channels = {
     # "general": set()
