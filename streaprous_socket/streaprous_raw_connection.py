@@ -340,6 +340,9 @@ def clean_expired_connections(timeout=60):
             for k in expired:
                 print(f"[Streap_raw] clean_expired_connections: Session [{k[0]}:{k[1]}] Connection timed out ({timeout}s inactivity). Remove connection.")
                 del connections[k]
+                recv_buffers.pop(k, None)
+        for k in expired:
+            remove_packet_queue(k)
 
 
 def create_raw_socket() -> socket.socket:
@@ -454,7 +457,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
 
             # Unpack the received TCP header
             tcph = struct.unpack('!HHLLBBHHH', tcp_packet[:20])
-            src_port, dest_port, pkt_seq, pkt_ack, flags, first_pkt_window = (
+            src_port, dest_port, pkt_seq, pkt_ack, flags, outer_pkt_window = (
                 tcph[0],
                 tcph[1],
                 tcph[2],
@@ -469,6 +472,8 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
 
             syn_flag = (flags & 0x02) >> 1
             ack_flag = (flags & 0x10) >> 4
+            rst_flag = (flags & 0x04) >> 2
+            fin_flag = (flags & 0x01)
 
             # Build client_key from client IP and client port
             client_ip = socket.inet_ntoa(packet[12:16])
@@ -478,6 +483,10 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
 
             # Create queue for each connection associated 
             # with tupple client_key=(client_ip, client_port)
+            with connections_lock:
+                exists = client_key in connections
+                if not (syn_flag == 1 and ack_flag == 0) and not exists:
+                    continue
             q = get_packet_queue(client_key)
             print(f"[Streap_raw] accept: Createet per-connection queue for {client_key}")
             with connections_lock:
@@ -493,7 +502,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                         client_seq=0,
                         expected_final_ack=0,
                         last_activity=time.time(),
-                        window_size=first_pkt_window,
+                        window_size=outer_pkt_window,
                     )
                 session = connections[client_key]
 
@@ -501,6 +510,8 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
             # Perform 3 handshake step
             # STEP 1: Obtain client SYN 
             if syn_flag == 1 and ack_flag == 0:
+                if session.state in ("SYN_RCVD", "ESTABLISHED"):
+                    continue
                 print(f"\nHandshake1: Received SYN from Client ({client_ip}:{client_port}) (Seq={pkt_seq})")
 
                 server_seq = randint(0, 0xFFFF)
@@ -539,11 +550,11 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                         client_seq=pkt_seq, 
                         expected_final_ack=server_seq + 1,
                         last_activity=time.time(),
-                        window_size=first_pkt_window
+                        window_size=outer_pkt_window
                     )
                     session = connections[client_key]
 
-                # STEP 3: Wait for client FIN-ACK
+                # STEP 3: Wait for client FIN-ACK (Final ack)
                 # The final ACK will arrive on the per-connection queue, not the SYN queue
                 deadline = time.time() + 10.0
                 while time.time() < deadline:
@@ -574,10 +585,15 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
 
                     syn_flag = (flags & 0x02) >> 1
                     ack_flag = (flags & 0x10) >> 4
+                    rst_flag = (flags & 0x04) >> 2
+                    fin_flag = (flags & 0x01)
                     print(f"[Streap_raw] accept: Received packet in handshake wait - SYN={syn_flag}, ACK={ack_flag}, Seq={pkt_seq}, Ack={pkt_ack}")
 
                     # Check if this is the final ACK (ACK only, no SYN)
-                    if syn_flag == 0 and ack_flag == 1:
+                    if rst_flag == 1:
+                        print(f"[Streap_raw] accept: Received RST from {client_ip}:{client_port}, aborting handshake")
+                        break
+                    if syn_flag == 0 and ack_flag == 1 and rst_flag == 0 and fin_flag == 0 and pkt_ack == session.expected_final_ack:
                         print(f"[Streap_raw] accept: handshake3 Received FIN-ACK from Client (Seq={pkt_seq}, Ack={pkt_ack})")
 
                         with connections_lock:
@@ -620,7 +636,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                 continue
 
             # STEP 3 Exception handling: Capture FIN ACK on SYN queue ---
-            if session.state == "SYN_RCVD" and syn_flag == 0 and ack_flag == 1:
+            if session.state == "SYN_RCVD" and syn_flag == 0 and ack_flag == 1 and rst_flag == 0 and fin_flag == 0 and pkt_ack == session.expected_final_ack:
                 print(f"[Streap_raw] accept: handshake3 received Final ACK from Client on SYN queue (Seq={pkt_seq}, Ack={pkt_ack})")
                 print(f"[Streap_raw] accept: Fallback - got final ACK on SYN queue for {client_ip}:{client_port}")
 
@@ -640,7 +656,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                         client_seq=pkt_seq,
                         expected_final_ack=session.expected_final_ack,
                         last_activity=time.time(),
-                        window_size=pkt_window,
+                        window_size=outer_pkt_window,
                     )
                     session = connections[client_key]
 
