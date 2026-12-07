@@ -678,7 +678,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
 
 recv_buffers={}
 
-def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
+def run_conn_recv(s: socket.socket, conn_info: conn_struct, idle_timeout: float = 30.0) -> bytes:
     """
     Receive data on an established connection using raw sockets.
     This function handles incoming packets for a specific connection by reading
@@ -699,6 +699,7 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
     
     # Get the packet queue for this connection from the dispatcher
     packet_queue = get_packet_queue(client_key)
+    last_recv_time = time.time()
     
     print(f"[Streap_raw] run_conn_recv: Starting receive loop for {client_ip}:{client_port} (waiting for data...)")
     
@@ -708,6 +709,12 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
             try:
                 packet, addr = packet_queue.get(timeout=1.0)
             except queue.Empty:
+                with connections_lock:
+                    if client_key not in connections:
+                        return b""
+                if time.time() - last_recv_time >= idle_timeout:
+                    print(f"[Streap_raw] run_conn_recv: Idle timeout ({idle_timeout}s) for {client_ip}:{client_port}")
+                    return b""
                 continue
 
             # Extract IP Header Length
@@ -735,6 +742,8 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
             # Check if this packet is for our connection
             if src_port != client_port:
                 continue
+
+            last_recv_time = time.time()
             
             syn_flag = (flags & 0x02) >> 1
             ack_flag = (flags & 0x10) >> 4
@@ -746,7 +755,7 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
 
             with connections_lock:
                 if client_key not in connections:
-                    continue
+                    return b""
                 session = connections[client_key]
                 recv_buffers.setdefault(client_key, {'in_order': bytearray(), 'out_of_order': {}})      
             # Handle FIN (connection close)
@@ -795,49 +804,55 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                     print(f"[Streap_raw] Received {len(app_payload)} bytes of data from {client_ip}:{client_port}")
                     print(f"[Streap_raw] Received payload: {app_payload[:100]}...")
                     data_return = b""
-                    expected_seq = session.client_seq
-                    if pkt_seq == expected_seq: #in_order
-                        recv_buffers[client_key]['in_order'] += app_payload
-                        next_ack = pkt_seq + len(app_payload)
-                        while next_ack in recv_buffers[client_key]['out_of_order']:
-                            payload = recv_buffers[client_key]['out_of_order'].pop(next_ack)
-                            recv_buffers[client_key]['in_order'] += payload
-                            next_ack += len(payload)
-                            
-                        data_return = bytes(recv_buffers[client_key]['in_order'])
-                        recv_buffers[client_key]['in_order'].clear()
-                        used_buffer = sum(len(v) for v in recv_buffers[client_key]['out_of_order'].values())
-                        rwnd = max(0, min(DEFAULT_TCP_WINDOW_BYTES, MAX_RECV_BUFFER_BYTES - used_buffer))
+                    with connections_lock:
+                        if client_key not in connections:
+                            return b""
+                        session = connections[client_key]
+                        recv_buffers.setdefault(client_key, {'in_order': bytearray(), 'out_of_order': {}})
+                        expected_seq = session.client_seq
                         
-                    elif pkt_seq > expected_seq: #out_of_order
-                        used_buffer = len(recv_buffers[client_key]['in_order']) + sum(len(v) for v in recv_buffers[client_key]['out_of_order'].values())
-                
-                        if used_buffer + len(app_payload) <= MAX_RECV_BUFFER_BYTES:
-                            recv_buffers[client_key]['out_of_order'][pkt_seq] = app_payload
-                            used_buffer += len(app_payload)
-                        rwnd = max(0, min(DEFAULT_TCP_WINDOW_BYTES, MAX_RECV_BUFFER_BYTES - used_buffer))
-                        next_ack = expected_seq
-                    # Send ACK for received data IMMEDIATELY (fast path)
-                    # next_ack = pkt_seq + len(app_payload)
-                    else:
-                        used_buffer = len(recv_buffers[client_key]['in_order']) + sum(len(v) for v in recv_buffers[client_key]['out_of_order'].values())
-                        rwnd = max(0, min(DEFAULT_TCP_WINDOW_BYTES, MAX_RECV_BUFFER_BYTES - used_buffer))
-                        next_ack = expected_seq
+                        if pkt_seq == expected_seq: #in_order
+                            recv_buffers[client_key]['in_order'] += app_payload
+                            next_ack = pkt_seq + len(app_payload)
+                            while next_ack in recv_buffers[client_key]['out_of_order']:
+                                payload = recv_buffers[client_key]['out_of_order'].pop(next_ack)
+                                recv_buffers[client_key]['in_order'] += payload
+                                next_ack += len(payload)
+                                
+                            data_return = bytes(recv_buffers[client_key]['in_order'])
+                            recv_buffers[client_key]['in_order'].clear()
+                            used_buffer = sum(len(v) for v in recv_buffers[client_key]['out_of_order'].values())
+                            rwnd = max(0, min(DEFAULT_TCP_WINDOW_BYTES, MAX_RECV_BUFFER_BYTES - used_buffer))
+                            
+                        elif pkt_seq > expected_seq: #out_of_order
+                            used_buffer = len(recv_buffers[client_key]['in_order']) + sum(len(v) for v in recv_buffers[client_key]['out_of_order'].values())
+                    
+                            if used_buffer + len(app_payload) <= MAX_RECV_BUFFER_BYTES:
+                                recv_buffers[client_key]['out_of_order'][pkt_seq] = app_payload
+                                used_buffer += len(app_payload)
+                            rwnd = max(0, min(DEFAULT_TCP_WINDOW_BYTES, MAX_RECV_BUFFER_BYTES - used_buffer))
+                            next_ack = expected_seq
+
+                        # Send ACK for received data IMMEDIATELY (fast path)
+                        # next_ack = pkt_seq + len(app_payload)
+                        else:
+                            used_buffer = len(recv_buffers[client_key]['in_order']) + sum(len(v) for v in recv_buffers[client_key]['out_of_order'].values())
+                            rwnd = max(0, min(DEFAULT_TCP_WINDOW_BYTES, MAX_RECV_BUFFER_BYTES - used_buffer))
+                            next_ack = expected_seq
+                        
+                        # Update sequence numbers AFTER ACK sent
+                        connections[client_key] = session._replace(
+                            server_seq=session.server_seq,
+                            client_seq=next_ack,
+                            last_activity=time.time()
+                            )
+                        
                     ack_packet = build_tcp_packet(session.server_ip, client_ip, listen_port, client_port,
-                                                  seq=session.server_seq, ack_seq=next_ack, ack=1, window = rwnd)
+                                                seq=session.server_seq, ack_seq=next_ack, ack=1, window = rwnd)
                     ip_header = build_ip_header(session.server_ip, client_ip, socket.IPPROTO_TCP, len(ack_packet))
                     s.sendto(ip_header + ack_packet, (client_ip, 0))
                     print(f"[Streap_raw] Sent ACK for data (Ack={next_ack})")
-                    
-                    # Update sequence numbers AFTER ACK sent
-                    with connections_lock:
-                        if client_key in connections:
-                            connections[client_key] = session._replace(
-                                server_seq=session.server_seq,
-                                client_seq=next_ack,
-                                last_activity=time.time()
-                            )
-                        
+
                     # Return the received payload
                     if not data_return:
                         continue
@@ -897,7 +912,12 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
     packet_queue = get_packet_queue(client_key)
 
     unacked_segments= {}
-
+    
+    cubic_origin = 0.0    # gốc đường cong CUBIC cố định trong 1 epoch (xem Chỗ 5)
+    timer_start = None    # đồng hồ RTO duy nhất theo Slide 3-87 & 3-150 (xem Chỗ 2, 3, 5, 7)
+    timeout_retries = 0   # đếm số lần timeout liên tiếp (xem Chỗ 7)
+    MAX_RETRIES = 6
+    MAX_PROBES = 8
 #  - feature 2: probe timer - 
     probe_timer_armed = False
     probe_pto = INITIAL_SEC
