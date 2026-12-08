@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Hybrid P2P Chat</title>
+  <link rel="icon" href="data:,">
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: #f3f5f8; color: #1f2937; height: 100vh; display: flex; flex-direction: column; }
+    header { background: #1e3a8a; color: #fff; padding: 10px 16px; display: flex; justify-content: space-between; align-items: center; }
+    header small { opacity: 0.9; font-size: 13px; }
+    #loginView { max-width: 340px; margin: 72px auto; background: #fff; padding: 24px; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.08); }
+    #loginView h2 { margin-top: 0; font-size: 20px; }
+    .field { margin-bottom: 14px; }
+    .field label { display: block; font-size: 13px; margin-bottom: 5px; color: #4b5563; }
+    input[type="text"], input[type="password"] { width: 100%; padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 14px; }    button { cursor: pointer; border: none; border-radius: 6px; padding: 7px 12px; font-size: 13px; background: #2563eb; color: #fff; }
+    button:hover { background: #1d4ed8; }
+    button.sec { background: #e5e7eb; color: #111827; }
+    button.sec:hover { background: #d1d5db; }
+    #chatView { flex: 1; display: none; min-height: 0; }
+    .layout { display: flex; height: 100%; width: 100%; }
+    aside { width: 300px; background: #fff; border-right: 1px solid #e5e7eb; padding: 12px; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; }
+    .sec-title { font-size: 12px; font-weight: 700; text-transform: uppercase; color: #6b7280; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; }
+    .row { display: flex; gap: 6px; margin-bottom: 8px; }
+    .item { display: flex; justify-content: space-between; align-items: center; padding: 7px 8px; border-radius: 6px; cursor: pointer; font-size: 14px; margin-bottom: 4px; gap: 6px; }
+    .item:hover { background: #f3f4f6; }
+    .item.active { background: #dbeafe; font-weight: 600; color: #1e40af; }
+    .badge { background: #dc2626; color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 999px; font-weight: 700; }
+    .ok-tag { font-size: 11px; color: #059669; font-weight: 600; }
+    main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+    .chat-head { background: #fff; border-bottom: 1px solid #e5e7eb; padding: 10px 16px; display: flex; justify-content: space-between; align-items: center; }
+    #msgBox { flex: 1; padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+    .msg { background: #fff; border: 1px solid #e5e7eb; padding: 8px 12px; border-radius: 8px; max-width: 78%; word-wrap: break-word; }
+    .msg.mine { align-self: flex-end; background: #eff6ff; border-color: #bfdbfe; }
+    .msg-meta { font-size: 11px; color: #6b7280; margin-bottom: 3px; }
+    .composer { background: #fff; border-top: 1px solid #e5e7eb; padding: 10px 14px; display: flex; gap: 8px; }
+    .status { font-size: 12px; color: #4b5563; }
+    .status.err { color: #dc2626; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <header>
+    <strong>Hybrid P2P Chat (StreapRous)</strong>
+    <small id="identityBar">Not logged in</small>
+  </header>
+
+  <section id="loginView">
+    <h2>Login to Chat</h2>
+    <div class="field">
+      <label for="loginUser">Username</label>
+      <input id="loginUser" type="text" placeholder="alice / bob / charlie">
+    </div>
+    <div class="field">
+      <label for="loginPass">Password</label>
+      <input id="loginPass" type="password" placeholder="Enter password"
+             onkeydown="if (event.key === 'Enter') doLogin()">
+    </div>
+    <button style="width:100%;" onclick="doLogin()">Login &amp; Register Peer</button>
+    <p id="loginStatus" class="status err"></p>
+  </section>
+
+  <section id="chatView">
+    <div class="layout">
+      <aside>
+        <div>
+          <div class="sec-title"><span>Channels</span></div>
+          <div class="row">
+            <input id="newChannel" type="text" placeholder="new channel..."
+                   onkeydown="if (event.key === 'Enter') joinChannel()">
+            <button onclick="joinChannel()">Join</button>
+          </div>
+          <div id="channelList"></div>
+        </div>
+
+        <div>
+          <div class="sec-title"><span>Direct Messages (Connected)</span></div>
+          <div id="dmList"></div>
+        </div>
+
+        <div>
+          <div class="sec-title">
+            <span>Tracker Peers</span>
+            <button class="sec" onclick="refreshDirectory()">Refresh</button>
+          </div>
+          <div id="peerList"></div>
+        </div>
+      </aside>
+
+      <main>
+        <div class="chat-head">
+          <strong id="activeTitle">No Channel</strong>
+          <span id="statusMsg" class="status">Ready</span>
+        </div>
+        <div id="msgBox"></div>
+        <div class="composer">
+          <input id="fileInput" type="file" style="display:none" onchange="onFilePicked()">
+          <button type="button" class="sec" onclick="document.getElementById('fileInput').click()">Attach</button>
+          <span id="fileNameTag" class="status" style="align-self:center; white-space:nowrap;"></span>
+          <input id="msgInput" type="text" placeholder="Type message and press Enter..."
+                 onkeydown="if (event.key === 'Enter') sendMessage()">
+          <button onclick="sendMessage()">Send</button>
+        </div>
+      </main>
+    </div>
+  </section>
+
+  <script>
+    let activeConv = "";
+    let lastState = null;
+    let isPolling = false;
+    let wasLoggedIn = false;
+    function esc(s) {
+      return String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+    function handleSessionExpired(reason = "Session expired. Please log in again.") {
+      activeConv = "";
+      wasLoggedIn = false;
+      document.getElementById("identityBar").textContent = "Not logged in";
+      document.getElementById("loginPass").value = "";
+      document.getElementById("loginStatus").textContent = reason;
+      document.getElementById("loginView").style.display = "block";
+      document.getElementById("chatView").style.display = "none";
+    }
+    function setStatus(text, isErr = false) {
+      const el = document.getElementById("statusMsg");
+      el.textContent = text;
+      el.className = isErr ? "status err" : "status";
+    }
+
+    async function api(url, method = "GET", payload = null) {
+      const opts = { method };
+      if (payload !== null) {
+        opts.headers = { "Content-Type": "application/json" };
+        opts.body = JSON.stringify(payload);
+      }
+      try {
+        const res = await fetch(url, opts);
+        let data = {};
+        try {
+          data = await res.json();
+        } catch (_) {
+          data = {};
+        }
+        const errMsg = data.error || data.message || (!res.ok ? `HTTP ${res.status}` : "");
+        if (res.status === 401 && url !== "/login") {
+          handleSessionExpired(errMsg || "Session expired. Please log in again.");
+        }
+        return {
+          ok: res.ok,
+          status: res.status,
+          error: errMsg,
+          ...data,
+        };
+      } catch (err) {
+        return { ok: false, status: 0, error: err.message };
+      }
+    }
+
+    async function doLogin() {
+      const username = document.getElementById("loginUser").value.trim();
+      const password = document.getElementById("loginPass").value;
+      const msgEl = document.getElementById("loginStatus");
+      if (!username) {
+        msgEl.textContent = "Username is required";
+        return;
+      }
+      if (!password) {
+        msgEl.textContent = "Password is required";
+        return;
+      }
+      msgEl.textContent = "Logging in...";
+      const res = await api("/login", "POST", { username, password });
+      if (!res.ok) {
+        msgEl.textContent = res.error || "Login failed";
+        return;
+      }
+      msgEl.textContent = "";
+      await loadState(true);
+    }
+
+    async function refreshDirectory() {
+      setStatus("Fetching peer directory...");
+      const res = await api("/get-list", "GET");
+      if (!res.ok) {
+        setStatus(res.error || "Failed to fetch peers", true);
+        return;
+      }
+      const peers = Array.isArray(res.peers) ? res.peers : [];
+      setStatus(`Synced ${peers.length} peer(s) from Tracker`);
+      await loadState(false);
+    }
+
+    async function joinChannel(chName = null) {
+      const input = document.getElementById("newChannel");
+      const ch = (chName !== null ? chName : input.value).trim();
+      if (!ch) return;
+      const res = await api("/add-list", "POST", { channel: ch });
+      if (!res.ok) {
+        setStatus(res.error || "Could not join channel", true);
+        return;
+      }
+      if (chName === null) input.value = "";
+      activeConv = ch;
+      setStatus(`Joined #${ch}`);
+      await loadState(true);
+    }
+
+    async function connectPeer(username, ip, port) {
+      setStatus(`Connecting to ${username}...`);
+      const res = await api("/connect-peer", "POST", { username, ip, port });
+      if (!res.ok) {
+        setStatus(res.error || "Connect failed", true);
+        return;
+      }
+      setStatus(`Connected P2P with ${res.peer || username} (${ip}:${port})`);
+      await loadState(false);
+    }
+
+    async function selectConv(convKey) {
+      activeConv = convKey;
+      if (lastState && lastState.unread && lastState.unread[convKey] > 0) {
+        lastState.unread[convKey] = 0;
+        await api("/read", "POST", { channel: convKey });
+      }
+      render(true);
+    }
+
+
+    function render(forceScroll = false) {
+      const st = lastState;
+      if (!st) return;
+
+      const addr = st.address || "";
+      document.getElementById("identityBar").textContent = st.logged_in
+        ? `${st.username} (${addr})`
+        : `Guest (${addr})`;
+
+      document.getElementById("loginView").style.display = st.logged_in ? "none" : "block";
+      document.getElementById("chatView").style.display = st.logged_in ? "flex" : "none";
+      if (!st.logged_in) {
+        if (wasLoggedIn) {
+          handleSessionExpired("Session expired. Please log in again.");
+        }
+        return;
+      }
+      wasLoggedIn = true;
+
+      const unread = st.unread || {};
+      const chNames = new Set(st.channels || []);
+
+      const chHtml = [...chNames]
+        .sort((a, b) => a.localeCompare(b))
+        .map(ch => {
+          const cnt = unread[ch] || 0;
+          const active = activeConv === ch ? "active" : "";
+          const badge = cnt > 0 ? `<span class="badge">${cnt}</span>` : "";
+          return `<div class="item ${active}" onclick="selectConv('${esc(ch)}')">
+            <span># ${esc(ch)}</span>${badge}
+          </div>`;
+        }).join("");
+      document.getElementById("channelList").innerHTML = chHtml;
+
+      const connectedMap = st.connected_peers || {};
+      const connectedNames = new Set(Object.keys(connectedMap));
+      const dmPeers = new Set([
+        ...connectedNames,
+        ...Object.keys(st.messages || {}).filter(k => k.startsWith("dm:")).map(k => k.slice(3))
+      ]);
+      const dmHtml = [...dmPeers].sort().map(uname => {
+        const key = "dm:" + uname;
+        const cnt = unread[key] || 0;
+        const active = activeConv === key ? "active" : "";
+        const badge = cnt > 0 ? `<span class="badge">${cnt}</span>` : "";
+        return `<div class="item ${active}" onclick="selectConv('${esc(key)}')">
+          <span>@ ${esc(uname)}</span>${badge}
+        </div>`;
+      }).join("") || `<div class="status">No connected peers yet</div>`;
+      document.getElementById("dmList").innerHTML = dmHtml;
+
+      const activeMap = st.active_peers || {};
+      const peerList = Object.values(activeMap).filter(p => p.username && p.username !== st.username);
+      const peerHtml = peerList.map(p => {
+        const action = connectedNames.has(p.username)
+          ? `<span class="ok-tag">Connected</span>`
+          : `<button onclick="connectPeer('${esc(p.username)}','${esc(p.ip)}',${Number(p.port)})">Connect</button>`;
+        return `<div class="item" style="cursor:default;">
+          <span><b>${esc(p.username)}</b><br><small>${esc(p.ip)}:${Number(p.port)}</small></span>
+          ${action}
+        </div>`;
+      }).join("") || `<div class="status">Click Refresh to load peers</div>`;
+      document.getElementById("peerList").innerHTML = peerHtml;
+      const title = !activeConv
+        ? "Select a channel or DM"
+        : (activeConv.startsWith("dm:") ? `@ ${activeConv.slice(3)} (DM)` : `# ${activeConv}`);
+      document.getElementById("activeTitle").textContent = title;
+
+      const box = document.getElementById("msgBox");
+      const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+      if (!activeConv) {
+        box.innerHTML = `<div class="status">Join a channel or connect a peer to start chatting.</div>`;
+      } else {
+        const msgs = (st.messages && st.messages[activeConv]) || [];
+        box.innerHTML = msgs.map(m => {
+          const cls = m.sender === st.username ? "msg mine" : "msg";
+          const textHtml = m.content ? `<div>${esc(m.content)}</div>` : "";
+          let fileHtml = "";
+          if (m.file && m.file.file_id) {
+            const sizeKb = Math.max(1, Math.ceil((m.file.size || 0) / 1024));
+            const isImg = (m.file.type || "").startsWith("image/");
+            const cachedUrl = fileCache[m.file.file_id];
+            let previewHtml = "";
+            if (isImg) {
+              previewHtml = cachedUrl
+                ? `<div style="margin-top:6px;"><img src="${esc(cachedUrl)}" style="max-width:240px; max-height:180px; border-radius:6px; display:block;"></div>`
+                : `<div style="margin-top:6px;"><button type="button" class="sec" onclick="previewImage('${esc(m.file.file_id)}', this)">Preview Image</button></div>`;
+            }
+            fileHtml = `<div style="margin-top:4px;">
+              <button type="button" class="sec" onclick="downloadFile('${esc(m.file.file_id)}', '${esc(m.file.name)}')">
+                &#128206; Download ${esc(m.file.name)} (${sizeKb} KB)
+              </button>
+              ${previewHtml}
+            </div>`;
+          }
+          return `<div class="${cls}">
+            <div class="msg-meta"><b>${esc(m.sender)}</b> &middot; ${esc(m.timestamp || "")}</div>
+            ${textHtml}
+            ${fileHtml}
+          </div>`;
+        }).join("") || `<div class="status">No messages yet.</div>`;
+      }
+
+      if (forceScroll || nearBottom) {
+        box.scrollTop = box.scrollHeight;
+      }
+    }
+
+    async function loadState(forceScroll = false) {
+      if (isPolling) return;
+      isPolling = true;
+      try {
+        const res = await api("/state", "GET");
+        if (!res.ok) return;
+
+        if (res.logged_in) {
+          const check = await api("/get-list", "GET");
+          if (!check.ok && check.status === 401) return;
+        }
+
+        lastState = res;
+        if (res.logged_in && activeConv && res.unread && res.unread[activeConv] > 0) {
+          res.unread[activeConv] = 0;
+          await api("/read", "POST", { channel: activeConv });
+        }
+        render(forceScroll);
+      } finally {
+        isPolling = false;
+      }
+    }
+    const MAX_FILE_BYTES = 200 * 1024 * 1024;
+    const fileCache = {};
+
+    async function fetchFileData(fileId) {
+      if (fileCache[fileId]) return fileCache[fileId];
+      setStatus("Downloading file...");
+      const res = await api("/get-file", "POST", { file_id: fileId });
+      if (!res.ok || !res.data) {
+        setStatus(res.error || "Failed to download file", true);
+        return null;
+      }
+      fileCache[fileId] = res.data;
+      setStatus("Ready");
+      return res.data;
+    }
+
+    async function downloadFile(fileId, fileName) {
+      const dataUrl = await fetchFileData(fileId);
+      if (!dataUrl) return;
+      const a = document.createElement("a");
+      a.href = dataUrl;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+
+    async function previewImage(fileId, btnEl) {
+      const dataUrl = await fetchFileData(fileId);
+      if (!dataUrl) return;
+      const img = document.createElement("img");
+      img.src = dataUrl;
+      img.style.cssText = "max-width:240px; max-height:180px; border-radius:6px; display:block; margin-top:6px;";
+      btnEl.replaceWith(img);
+    }
+
+    function onFilePicked() {
+      const file = document.getElementById("fileInput").files[0];
+      const tag = document.getElementById("fileNameTag");
+      if (!file) {
+        tag.textContent = "";
+        return;
+      }
+      if (file.size > MAX_FILE_BYTES) {
+        setStatus("File too large (max 20MB)", true);
+        document.getElementById("fileInput").value = "";
+        tag.textContent = "";
+        return;
+      }
+      tag.textContent = `${file.name} (${Math.ceil(file.size / 1024)} KB)`;
+    }
+
+    function readFileAsDataURL(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(new Error("Failed to read file"));
+        reader.readAsDataURL(file);
+      });
+    }
+
+    async function sendMessage() {
+      if (!activeConv) {
+        setStatus("Select or join a channel first", true);
+        return;
+      }
+      const input = document.getElementById("msgInput");
+      const fileInput = document.getElementById("fileInput");
+      const text = input.value.trim();
+      const pickedFile = fileInput.files[0] || null;
+      if (!text && !pickedFile) return;
+
+      let filePayload = null;
+      if (pickedFile) {
+        setStatus(`Encoding ${pickedFile.name}...`);
+        try {
+          const dataUrl = await readFileAsDataURL(pickedFile);
+          filePayload = {
+            name: pickedFile.name,
+            type: pickedFile.type || "application/octet-stream",
+            size: pickedFile.size,
+            data: dataUrl,
+          };
+        } catch (err) {
+          setStatus(err.message, true);
+          return;
+        }
+      }
+
+      let res;
+      if (activeConv.startsWith("dm:")) {
+        const target = activeConv.slice(3);
+        res = await api("/send-peer", "POST", {
+          target_user: target,
+          channel: activeConv,
+          content: text,
+          file: filePayload,
+        });
+      } else {
+        res = await api("/broadcast-peer", "POST", {
+          channel: activeConv,
+          content: text,
+          file: filePayload,
+        });
+      }
+
+      if (!res.ok) {
+        setStatus(res.error || "Send failed", true);
+        return;
+      }
+      input.value = "";
+      fileInput.value = "";
+      document.getElementById("fileNameTag").textContent = "";
+
+      if (Array.isArray(res.sent_to)) {
+        setStatus(`Sent to: ${res.sent_to.join(", ") || "local only"}`);
+      } else {
+        setStatus(`Sent DM to ${res.to || activeConv.slice(3)}`);
+      }
+      await loadState(true);
+    }
+    setInterval(() => loadState(false), 2500);
+    loadState(true);
+  </script>
+</body>
+</html>
