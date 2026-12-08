@@ -757,22 +757,24 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct, idle_timeout: float 
                 if client_key not in connections:
                     return b""
                 session = connections[client_key]
-                recv_buffers.setdefault(client_key, {'in_order': bytearray(), 'out_of_order': {}})      
-            # Handle FIN (connection close)
+                recv_buffers.setdefault(client_key, {'in_order': bytearray(), 'out_of_order': {}})
+                
+            # Handle FIN (connection close -> CLOSE_WAIT, de close_connection gui FIN thu 2)
             if fin_flag:
                 print(f"[Streap_raw] Received FIN from {client_ip}:{client_port}")
-                # Send ACK for FIN
+                next_ack = pkt_seq + 1
                 ack_packet = build_tcp_packet(listen_ip, client_ip, listen_port, client_port,
-                                              seq=session.server_seq, ack_seq=pkt_seq + 1, ack=1)
+                                              seq=session.server_seq, ack_seq=next_ack, ack=1)
                 ip_header = build_ip_header(listen_ip, client_ip, socket.IPPROTO_TCP, len(ack_packet))
                 s.sendto(ip_header + ack_packet, (client_ip, 0))
-                
+
                 with connections_lock:
                     if client_key in connections:
-                        del connections[client_key]
-                        recv_buffers.pop(client_key, None)
-                # Clean up packet queue
-                remove_packet_queue(client_key)
+                        connections[client_key] = session._replace(
+                            state="CLOSE_WAIT",
+                            client_seq=next_ack,
+                            last_activity=time.time()
+                        )
                 return b""
 
             # Handle RST (connection reset)
@@ -913,11 +915,12 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
 
     unacked_segments= {}
     
-    cubic_origin = 0.0    # gốc đường cong CUBIC cố định trong 1 epoch (xem Chỗ 5)
-    timer_start = None    # đồng hồ RTO duy nhất theo Slide 3-87 & 3-150 (xem Chỗ 2, 3, 5, 7)
-    timeout_retries = 0   # đếm số lần timeout liên tiếp (xem Chỗ 7)
-    MAX_RETRIES = 6
-    MAX_PROBES = 8
+    cubic_origin = 0.0    # gốc đường cong CUBIC cố định trong 1 epoch 
+    timer_start = None     
+    rtt_sample_seq = None   # 1 segment mẫu mỗi chu kỳ RTT
+    rtt_sample_end = None
+    rtt_sample_time = 0.0
+
 #  - feature 2: probe timer - 
     probe_timer_armed = False
     probe_pto = INITIAL_SEC
@@ -941,7 +944,7 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
                     print(f"[Streap_raw] run_conn_send Connection lost for {client_ip}:{client_port}")
                     return -1
                 curr_session = connections[client_key]
-                
+            
             while next_seq < target:
                 in_flight = next_seq - send_base
                 #feature 3 (sửa) cai cwnd phải ép về int để thỏa cái chunk_size phải là int
@@ -960,18 +963,23 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
         
                 print(f"[Streap_raw] run_conn_send Sent {bytes_sent} bytes to {client_ip}:{client_port}")
                 offset += bytes_sent
-                #feature 3 (sửa)
-                unacked_segments[next_seq] = [chunk, time.time(), False]
-                next_seq += bytes_sent
+                now_send = time.time()
+                unacked_segments[next_seq] = [chunk, now_send, False]
                 
-                
-        
+                if timer_start is None:
+                    timer_start = now_send
+                if rtt_sample_seq is None and cc_state != CongestionState.FAST_RECOVERY:
+                    rtt_sample_seq = next_seq
+                    rtt_sample_end = next_seq + bytes_sent
+                    rtt_sample_time = now_send
+
                 # Update sequence numbers
+                next_seq += bytes_sent
                 with connections_lock:
                     if client_key in connections:
                         connections[client_key] = curr_session._replace(
                             server_seq=next_seq,
-                            last_activity=time.time()
+                            last_activity=now_send
                         )
             processed_packets = []
 
@@ -990,6 +998,8 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
             if probe_timer_armed:
                 time_to_deadline = max(0.005, next_probe_deadline - time.time())
                 current_timeout = min(timeout_interval, time_to_deadline)
+            elif (timer_start is not None) and (send_base in unacked_segments):
+                current_timeout = max(0.005, (timer_start + timeout_interval) - time.time())
             else:
                 current_timeout = timeout_interval
             try:
@@ -1036,33 +1046,34 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
 
                 with connections_lock:
                     if client_key not in connections:
-                        continue
+                        return -1
                     session = connections[client_key]
+                    curr_session = session
 
                 
                 # Handle RST (connection reset)
                 if fin_flag: 
                     print(f"[Streap_raw] Received FIN from {client_ip}:{client_port}")
                     # Send ACK for FIN
+                    next_ack = pkt_seq + 1
                     ack_packet = build_tcp_packet(listen_ip, client_ip, listen_port, client_port,
-                                                seq=session.server_seq, ack_seq=pkt_seq + 1, ack=1)
+                                                seq=session.server_seq, ack_seq=next_ack, ack=1)
                     ip_header = build_ip_header(listen_ip, client_ip, socket.IPPROTO_TCP, len(ack_packet))
                     s.sendto(ip_header + ack_packet, (client_ip, 0))
                                     
                     with connections_lock:
-                        # if client_key in connections:
-                            # del connections[client_key]
-                            # recv_buffers.pop(client_key, None)
-                        # Clean up packet queue
-                        remove_packet_queue(client_key)
+                        connections[client_key] = session._replace(
+                                state="CLOSE_WAIT",
+                                client_seq=next_ack,
+                                last_activity=time.time()
+                            )
                     return -1
 
                 if rst_flag:
                     print(f"[Streap_raw] Received RST from {client_ip}:{client_port}")
-                    # with connections_lock:
-                        # if client_key in connections:
-                            # del connections[client_key]
-                    # Clean up packet queue
+                    with connections_lock:
+                        connections.pop(client_key, None)
+                        recv_buffers.pop(client_key, None)
                     remove_packet_queue(client_key)
                     return -1
 
@@ -1112,20 +1123,25 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
                             # ^ feature 3 (thêm) ^
                             now = time.time()
                             acked_bytes = pkt_ack - send_base
-                            matched_seg_seq = None
-                            for seq, seg in unacked_segments.items():
-                                if seq + len(seg[0]) == pkt_ack:
-                                    matched_seg_seq = seq
-                                    break
-                            if matched_seg_seq in unacked_segments and not unacked_segments[matched_seg_seq][2]:
-                                sample_rtt = max(0.001, now - unacked_segments[matched_seg_seq][1])
-                                estimated_rtt, dev_rtt, timeout_interval = update_timeout_interval(estimated_rtt, dev_rtt, sample_rtt)
-                            
+                            if rtt_sample_seq is not None and pkt_ack >= rtt_sample_end:
+                                has_retrans = any (seg[2] for seq, seg in unacked_segments.items()
+                                    if seq + len(seg[0]) <= pkt_ack)
+                                if not has_retrans:
+                                    sample_rtt = max(0.001, now - rtt_sample_time)
+                                    estimated_rtt, dev_rtt, timeout_interval = update_timeout_interval(estimated_rtt, dev_rtt, sample_rtt)
+                                rtt_sample_seq = None
+                                rtt_sample_end = None
+                            # ----
                             send_base = pkt_ack
                             if next_seq < send_base:
                                 offset += (send_base - next_seq)
                                 next_seq = send_base
                             dup_ack_count = 0
+                            for acked_seq in list(unacked_segments.keys()):
+                                if acked_seq + len(unacked_segments[acked_seq][0]) <= pkt_ack:
+                                    del unacked_segments[acked_seq]
+                            timer_start = now if unacked_segments else None
+                            
                             # ^ Feature 3 (thêm) ^
                             if cc_state == CongestionState.FAST_RECOVERY:
                                 cwnd = float(ssthresh)
@@ -1137,16 +1153,12 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
                                     cc_state = CongestionState.CONGESTION_AVOIDANCE
                                     epoch_start = None
                             elif cc_state == CongestionState.CONGESTION_AVOIDANCE:
-                                target_cwnd, epoch_start, cubic_k = compute_cubic_target(
-                                    cwnd, w_max, epoch_start, cubic_k, now, MSS
+                                target_cwnd, epoch_start, cubic_k, cubic_origin = compute_cubic_target(
+                                    cwnd, w_max, epoch_start, cubic_k, cubic_origin, now, MSS
                                 )
                                 if target_cwnd > cwnd:
                                     cwnd += ((target_cwnd - cwnd) / cwnd) * acked_bytes
-                            # ----
-                        for acked_seq in list(unacked_segments.keys()):
-                            #feature 3 (sửa lại)
-                            if acked_seq + len(unacked_segments[acked_seq][0]) <= pkt_ack:
-                                del unacked_segments[acked_seq]
+
                         with connections_lock:
                             if client_key in connections:
                                 connections[client_key] = connections[client_key]._replace(
@@ -1174,14 +1186,18 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
                         # ^ Feature 3 (thêm) ^
                         now = time.time()
                         acked_bytes = pkt_ack - send_base
-                        matched_seg_seq = None
-                        for seq, seg in unacked_segments.items():
-                            if seq + len(seg[0]) == pkt_ack:
-                                matched_seg_seq = seq
-                                break
-                        if matched_seg_seq in unacked_segments and not unacked_segments[matched_seg_seq][2]:
-                            sample_rtt = max(0.001, now - unacked_segments[matched_seg_seq][1])
-                            estimated_rtt, dev_rtt, timeout_interval = update_timeout_interval(estimated_rtt, dev_rtt, sample_rtt)
+                        if (pkt_ack > send_base):
+                            # ^ feature 3 (thêm) ^
+                            now = time.time()
+                            acked_bytes = pkt_ack - send_base
+                            if rtt_sample_seq is not None and pkt_ack >= rtt_sample_end:
+                                has_retrans = any (seg[2] for seq, seg in unacked_segments.items()
+                                    if seq + len(seg[0]) <= pkt_ack)
+                                if not has_retrans:
+                                    sample_rtt = max(0.001, now - rtt_sample_time)
+                                    estimated_rtt, dev_rtt, timeout_interval = update_timeout_interval(estimated_rtt, dev_rtt, sample_rtt)
+                                rtt_sample_seq = None
+                                rtt_sample_end = None
                         # ----
                         send_base = pkt_ack
                         if next_seq < send_base:
@@ -1192,6 +1208,7 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
                             # ^feature 3 (sửa)^
                             if acked_seq + len(unacked_segments[acked_seq][0]) <= pkt_ack:
                                 del unacked_segments[acked_seq]
+                        timer_start = now if unacked_segments else None
                         #  ^Feature 3^
                         if cc_state == CongestionState.FAST_RECOVERY:
                             cwnd = float(ssthresh)
@@ -1203,8 +1220,8 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
                                 cc_state = CongestionState.CONGESTION_AVOIDANCE
                                 epoch_start = None
                         elif cc_state == CongestionState.CONGESTION_AVOIDANCE:
-                            target_cwnd, epoch_start, cubic_k = compute_cubic_target(
-                                cwnd, w_max, epoch_start, cubic_k, now, MSS
+                            target_cwnd, epoch_start, cubic_k, cubic_origin = compute_cubic_target(
+                                cwnd, w_max, epoch_start, cubic_k, cubic_origin, now, MSS
                             )
                             if target_cwnd > cwnd:
                                 cwnd += ((target_cwnd - cwnd) / cwnd) * acked_bytes
@@ -1236,14 +1253,15 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
                                 seg = unacked_segments[send_base]
                                 with connections_lock:
                                     local_rwnd = get_local_rwnd(recv_buffer=recv_buffers, client_key=client_key)
-                                send_tcp_data_segment(
-                                        s, listen_ip, client_ip, listen_port, client_port,
-                                        seq=send_base, ack_seq=session.client_seq, payload=seg[0], window = local_rwnd
-                                    )
+                                
+                                send_tcp_data_segment(s, listen_ip, client_ip, listen_port, client_port,
+                                                      seq=send_base, ack_seq=curr_session.client_seq, payload=seg[0], window = local_rwnd)
                                 seg[1] = time.time()
-                                #feature 3(thêm cho cái cờ)
+                                timer_start = seg[1]
                                 seg[2] = True
-                                # ^ Feature 3 ^
+                                if rtt_sample_seq is not None and send_base <= rtt_sample_seq:
+                                    rtt_sample_seq = None
+                                    rtt_sample_end = None
                             elif dup_ack_count > 3 and cc_state == CongestionState.FAST_RECOVERY:
                                 cwnd += float(MSS)
                           # ====================
@@ -1256,13 +1274,10 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
                     #         )
                 
             
-            if (not probe_timer_armed) and (send_base in unacked_segments):
+            if (not probe_timer_armed) and (timer_start is not None) and (send_base in unacked_segments):
                 oldest_seg = unacked_segments[send_base]
-                
-                if time.time() - oldest_seg[1] >= timeout_interval:  
-                    # Retransmit
-                    
-                    
+
+                if time.time() - timer_start >= timeout_interval:
                     w_max = cwnd
                     ssthresh = max(int(cwnd * CUBIC_BETA), 2 * MSS)
                     cwnd = float(MSS)
@@ -1271,13 +1286,18 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
                     dup_ack_count = 0
 
                     oldest_seg[2] = True
+                    if rtt_sample_seq is not None and send_base <= rtt_sample_seq:
+                        rtt_sample_seq = None
+                        rtt_sample_end = None
+
                     with connections_lock:
                         local_rwnd = get_local_rwnd(recv_buffer=recv_buffers, client_key=client_key)
                     send_tcp_data_segment(
-                            s, listen_ip, client_ip, listen_port, client_port,
-                            seq=send_base, ack_seq=session.client_seq, payload=oldest_seg[0], window = local_rwnd
-                        )
+                        s, listen_ip, client_ip, listen_port, client_port,
+                        seq=send_base, ack_seq=curr_session.client_seq, payload=oldest_seg[0], window=local_rwnd
+                    )
                     oldest_seg[1] = time.time()
+                    timer_start = oldest_seg[1]
                     timeout_interval = min(timeout_interval * 2, MAX_SEC)
                     print(f"[Streap_raw] run_conn_send: Retransmitted segment at Seq={send_base} due to timeout")
    
@@ -1364,6 +1384,7 @@ def compute_cubic_target(
     w_max: float,
     epoch_start,
     cubic_k: float,
+    origin_point: float,
     now: float,
     mss: int,
 ):
@@ -1375,19 +1396,14 @@ def compute_cubic_target(
         # dieu kien cua phase 2
         if cwnd < w_max:
             cubic_k = (max(0.0, (w_max - cwnd) / mss_f) /CUBIC_C ) ** (1.0 / 3.0)
-            total_bytes = w_max
+            origin_point = w_max
         # khi tham do
         else:
             cubic_k = 0.0
-            total_bytes = cwnd
+            origin_point = cwnd
             
-#dieu kien cua ack2,3,4
-    else:
-        total_bytes = w_max if w_max > 0.0 else  cwnd
-
-
     t = max(0.0, now - epoch_start)
-    w_cubic_seg = CUBIC_C*((t -cubic_k) ** 3) + (total_bytes / mss_f)
+    w_cubic_seg = CUBIC_C*((t -cubic_k) ** 3) + (origin_point / mss_f)
     w_cubic_bytes = w_cubic_seg * mss_f
 
-    return w_cubic_bytes, epoch_start, cubic_k
+    return w_cubic_bytes, epoch_start, cubic_k, origin_point
