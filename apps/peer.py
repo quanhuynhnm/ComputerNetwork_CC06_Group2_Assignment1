@@ -109,7 +109,7 @@ def raw_connect(sock, local_ip: str, local_port: int, remote_ip: str, remote_por
 
 
 def raw_http_request(dst_ip: str, dst_port: int, method: str, path: str,
-                     payload: str = None, src_ip: str = None, timeout: float = 5.0, cookie: str=""):
+                     payload: str = None, src_ip: str = None, timeout: float = 15.0, cookie: str=""):
     local_ip = src_ip if (src_ip and src_ip != "0.0.0.0") else get_interface_ip()
     local_port = int(PEER_STATE["port"])
 
@@ -462,7 +462,7 @@ def broadcast_peer(headers="guest", body="anonymous"):
         }
         channel_messages.setdefault(channel, []).append(msg_obj)
         # targets = list(connected_peers.items())
-        member_list = tracker.channels.get(channel, [])
+        # member_list = tracker.channels.get(channel, [])
         member_list = channel_members.get(channel, [])
         targets = [
             (uname, connected_peers[uname])
@@ -478,10 +478,6 @@ def broadcast_peer(headers="guest", body="anonymous"):
 
     return _json_bytes({"sent_to": sent_names, "message": msg_obj})
 
-
-# ---------------------------------------------------------------------------
-# 5. Các Route phục vụ Web UI cục bộ
-# ---------------------------------------------------------------------------
 
 @app.route("/ui/state", methods=["GET"])
 @app.route("/state", methods=["GET"])
