@@ -6,8 +6,7 @@ import struct
 import threading
 import time
 import secrets
-
-from apps import tracker
+import signal
 from daemon import StreapRous
 from daemon.backend import create_backend
 # ======================== SECURITY ========================
@@ -89,7 +88,12 @@ def raw_connect(sock, local_ip: str, local_port: int, remote_ip: str, remote_por
     local_seq = random.randint(1000, 0xFFFF)
 
     syn_pkt = build_tcp_packet(local_ip, remote_ip, local_port, remote_port, seq=local_seq, ack_seq=0, syn=1)
-    sock.sendto(build_ip_header(local_ip, remote_ip, socket.IPPROTO_TCP, len(syn_pkt)) + syn_pkt, (remote_ip, 0))
+    try:
+        sock.sendto(build_ip_header(local_ip, remote_ip, socket.IPPROTO_TCP, len(syn_pkt)) + syn_pkt, (remote_ip, 0))
+    except OSError as e:
+        print(f"[Peer] raw_connect: Failed to send SYN to {remote_ip}:{remote_port}: {e}")
+        remove_packet_queue(remote_key)
+        return None
 
     deadline = time.time() + timeout
     remote_seq = None
@@ -100,6 +104,8 @@ def raw_connect(sock, local_ip: str, local_port: int, remote_ip: str, remote_por
         except queue.Empty:
             continue
         ihl = (pkt[0] & 0x0F) * 4
+        if len(pkt) < ihl + 20:
+            continue
         tcph = struct.unpack("!HHLLBBHHH", pkt[ihl:ihl + 20])
         flags = tcph[5]
         if tcph[0] == remote_port and tcph[1] == local_port and (flags & 0x12) == 0x12 and tcph[3] == local_seq + 1:
@@ -114,7 +120,12 @@ def raw_connect(sock, local_ip: str, local_port: int, remote_ip: str, remote_por
     local_seq += 1
     remote_next_seq = remote_seq + 1
     ack_pkt = build_tcp_packet(local_ip, remote_ip, local_port, remote_port, seq=local_seq, ack_seq=remote_next_seq, ack=1)
-    sock.sendto(build_ip_header(local_ip, remote_ip, socket.IPPROTO_TCP, len(ack_pkt)) + ack_pkt, (remote_ip, 0))
+    try:
+        sock.sendto(build_ip_header(local_ip, remote_ip, socket.IPPROTO_TCP, len(ack_pkt)) + ack_pkt, (remote_ip, 0))
+    except OSError as e:
+        print(f"[Peer] raw_connect: Failed to send final ACK to {remote_ip}:{remote_port}: {e}")
+        remove_packet_queue(remote_key)
+        return None
 
     session = conn_struct(
         client_ip=remote_ip,
@@ -161,26 +172,40 @@ def raw_http_request(dst_ip: str, dst_port: int, method: str, path: str,
     http_bytes = ("\r\n".join(req_lines) + "\r\n\r\n").encode("utf-8") + body_bytes
 
     # with net_lock:
-    sock = create_raw_socket()
+    sock = None
     conn_info = None
     try:
+        sock = create_raw_socket()
         conn_info = raw_connect(sock, local_ip, local_port, dst_ip, dst_port, timeout=timeout)
         if conn_info is None:
             return 0, {}, '{"error": "TCP handshake timeout"}'
 
-        run_conn_send(sock, conn_info, http_bytes)
+        sent = run_conn_send(sock, conn_info, http_bytes)
+        if sent < 0:
+            return 0, {}, '{"error": "Connection broken or send timeout"}'
         raw_resp = _recv_full_http_raw(sock, conn_info)
+    except (socket.timeout, TimeoutError):
+        return 0, {}, '{"error": "Socket timeout"}'
+    except (BrokenPipeError, ConnectionResetError, OSError) as e:
+        return 0, {}, json.dumps({"error": f"Network error: {e}"})
     finally:
         if conn_info is not None:
-            close_connection(sock, conn_info)
-        sock.close()
+            try:
+                close_connection(sock, conn_info)
+            except Exception as e:
+                print(f"[Peer] close_connection error: {e}")
+        if sock is not None:
+            sock.close()
 
-    if b"\r\n\r\n" not in raw_resp:
+    if not raw_resp or b"\r\n\r\n" not in raw_resp:
         return 0, {}, ""
     head_bytes, resp_body = raw_resp.split(b"\r\n\r\n", 1)
     header_lines = head_bytes.decode("utf-8", errors="ignore").splitlines()
     first_line = header_lines[0] if header_lines else ""
-    status_code = int(first_line.split()[1]) if len(first_line.split()) >= 2 else 200
+    try:
+        status_code = int(first_line.split()[1]) if len(first_line.split()) >= 2 else 200
+    except ValueError:
+        status_code = 502
 
     resp_headers = {}
     for line in header_lines[1:]:
@@ -223,7 +248,7 @@ def _is_failed(res: dict) -> bool:
     return code == 0 or code >= 400 or ("error" in res and len(res) <= 2)
 
 
-def _http_call(target_ip: str, target_port: int, method: str, path: str, payload: dict = None) -> dict:
+def _http_call(target_ip: str, target_port: int, method: str, path: str, payload: dict = None, timeout: float = 15.0) -> dict:
     body_str = json.dumps(payload) if payload is not None else None
     
     is_tracker = (
@@ -239,7 +264,8 @@ def _http_call(target_ip: str, target_port: int, method: str, path: str, payload
         path,
         payload=body_str,
         src_ip=PEER_STATE["advertised_ip"],
-        cookie = send_cookie
+        cookie = send_cookie,
+        timeout = timeout,
     )
     if is_tracker:
         if "set-cookie" in resp_headers:
@@ -268,7 +294,9 @@ def _http_call(target_ip: str, target_port: int, method: str, path: str, payload
 def _send_p2p_async(target_ip: str, target_port: int, path: str, payload: dict):
     def _worker():
         try:
-            _http_call(target_ip, target_port, "POST", path, payload)
+            res = _http_call(target_ip, target_port, "POST", path, payload)
+            if _is_failed(res):
+                print(f"[Peer:{PEER_STATE['username'] or 'guest'}] Delivery failed to {target_ip}:{target_port}: {res.get('error')}")
         except Exception as exc:
             print(f"[Peer:{PEER_STATE['username'] or 'guest'}] P2P send error to {target_ip}:{target_port}: {exc}")
 
@@ -291,6 +319,20 @@ def _sync_peer_list() -> dict:
         for ch, members in channels_map.items():
             channel_members[ch] = list(members)
     return {"peers": list(active_peers.values()), "channels": res.get("channels", {})}
+
+HEARTBEAT_INTERVAL = 40  # < PEER_TTL (120s)
+def _heartbeat_loop():
+    """Dinh ky goi /get-list de Tracker cap nhat last_seen va UI co danh sach peer moi."""
+    while True:
+        time.sleep(HEARTBEAT_INTERVAL)
+        if not PEER_STATE.get("logged_in"):
+            continue
+        try:
+            res = _sync_peer_list()
+            if _is_failed(res):
+                print(f"[Peer:{PEER_STATE['username']}] Heartbeat failed: {res.get('error')}")
+        except Exception as e:
+            print(f"[Peer] Heartbeat error: {e}")
 
 
 # client - server
@@ -336,6 +378,19 @@ def login(headers="guest", body="anonymous"):
     print(f"[Peer:{username}] Registered at {PEER_STATE['advertised_ip']}:{PEER_STATE['port']}")
     return _json_bytes({"username": username})
 
+@app.route("/logout", methods=["POST"])
+@app.route("/logout/", methods=["POST"])
+def logout(headers="guest", body="anonymous"):
+    if PEER_STATE.get("logged_in"):
+        res = _http_call(PEER_STATE["tracker_ip"], PEER_STATE["tracker_port"], "POST", "/logout", {}, timeout=5.0)
+        if _is_failed(res):
+            print(f"[Peer] Tracker logout failed (will expire by TTL): {res.get('error')}")
+    with lock:
+        PEER_STATE["cookie"] = ""
+        PEER_STATE["logged_in"] = False
+        PEER_STATE["username"] = ""
+        connected_peers.clear()
+    return _json_bytes({"status": "logged_out"})
 
 @app.route("/peers", methods=["GET"])
 @app.route("/get-list", methods=["GET"])
@@ -548,7 +603,7 @@ def mark_read(headers="guest", body="anonymous"):
 
 
 def create_peer(port: int, tracker_ip: str, tracker_port: int, interface: str = None, server_ip: str = None):
-    advertised_ip = server_ip
+    advertised_ip = server_ip or get_interface_ip(interface)
     
     PEER_STATE.update({
         "username": "",
@@ -559,7 +614,21 @@ def create_peer(port: int, tracker_ip: str, tracker_port: int, interface: str = 
         "tracker_port": int(tracker_port),
     })
 
+    def _graceful_exit(signum, frame):
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        if PEER_STATE.get("logged_in"):
+            print(f"\n[Peer:{PEER_STATE['username']}] Shutting down, notifying tracker...")
+            try:
+                _http_call(PEER_STATE["tracker_ip"], PEER_STATE["tracker_port"], "POST", "/logout", {}, timeout=3.0)
+            except Exception as e:
+                print(f"[Peer] Failed to notify tracker on exit: {e}")
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, _graceful_exit)
+    signal.signal(signal.SIGTERM, _graceful_exit)
+    
     threading.Thread(target=clean_expired_connections, args=(60,), daemon=True).start()
+    threading.Thread(target=_heartbeat_loop, daemon=True).start()
 
     print(f"[Peer:guest] Ready at http://{advertised_ip}:{port}/ ")
     create_backend("0.0.0.0", int(port), routes=app.routes)

@@ -55,12 +55,13 @@ from .dictionary import CaseInsensitiveDict
 from streaprous_socket.streaprous_raw_connection import (
     create_raw_socket,
     accept,
+    close_all_connections,
     run_conn_recv,
     run_conn_send,
     close_connection,
     DEFAULT_INTERFACE_NAME
 )
-
+from streaprous_socket.streaprous_packet_dispatcher import stop_packet_dispatcher
 import selectors
 sel = selectors.DefaultSelector()
 
@@ -197,10 +198,10 @@ def run_backend(ip, port, routes, interface=None):
         interface = detect_interface(ip)
 
     # Process socket object using streaprous_raw_connection
+    server = None
     try:
         # Create raw socket
         server = create_raw_socket()
-        
         print("[Backend] Listening on port {}".format(port))
         if routes != {}:
             print("[Backend] route settings")
@@ -212,28 +213,47 @@ def run_backend(ip, port, routes, interface=None):
 
         # Main accept loop using streaprous raw connection
         while True:
-            # Accept connection using raw socket handshake
-            conn_info = accept(server, ip, port, interface)
-            
-            if conn_info is None:
-                continue
+            try:
+                # Accept connection using raw socket handshake
+                conn_info = accept(server, ip, port, interface)
                 
-            print("[Backend] Accepted connection from {}:{}".format(conn_info.client_ip, conn_info.client_port))
-            
-            # Handle client in a separate thread
-            client_thread = threading.Thread(
-                target=handle_client_raw,
-                args=(server, conn_info, routes),
-                daemon=True
-            )
-            client_thread.start()
-
+                if conn_info is None:
+                    continue
+                    
+                print("[Backend] Accepted connection from {}:{}".format(conn_info.client_ip, conn_info.client_port))
+                
+                # Handle client in a separate thread
+                client_thread = threading.Thread(
+                    target=handle_client_raw,
+                    args=(server, conn_info, routes),
+                    daemon=True
+                )
+                client_thread.start()
+            except KeyboardInterrupt:
+                raise
+            except (socket.timeout, BrokenPipeError, ConnectionResetError, OSError) as e:
+                print(f"[Backend] Transient socket error in accept loop (server keeps running): {e}")
+                continue
+            except Exception as e:
+                print(f"[Backend] Unexpected error in accept loop (server keeps running): {e}")
+                continue
+    except KeyboardInterrupt:
+        print("\n[Backend] Graceful shutdown requested (Ctrl+C).")
     except socket.error as e:
       print("Socket error: {}".format(e))
     except PermissionError:
       print("Permission error: Raw sockets require root privileges (sudo)")
     except Exception as e:
       print("Error: {}".format(e))
+    finally:
+        stop_packet_dispatcher()
+        close_all_connections()
+        if server:
+            try:
+                server.close()
+            except Exception:
+                pass
+        print("[Backend] Server resources cleaned up.")        
 
 
 def run_backend_standard(ip, port, routes):

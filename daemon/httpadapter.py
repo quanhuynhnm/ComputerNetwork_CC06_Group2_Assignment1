@@ -32,7 +32,7 @@ from .security import (
 )
 import asyncio
 import inspect
-import time
+import socket
 
 # Import streaprous raw connection functions
 from streaprous_socket.streaprous_raw_connection import (
@@ -55,7 +55,7 @@ def _recv_full_http_raw(sock, conn_info) -> bytes:
     for line in head.decode("utf-8", errors="ignore").split("\r\n"):
         if line.lower().startswith("content-length:"):
             try:
-                content_len = int(line.split(":", 1)[1].strip() or 0)
+                content_len = max(0, int(line.split(":", 1)[1].strip() or 0))
             except ValueError:
                 content_len = 0
             break
@@ -153,29 +153,59 @@ class HttpAdapter:
         # Response handler
         resp = self.response
 
-        # Handle the request
-        msg = conn.recv(1024).decode()
-        req.prepare(msg, routes)
         print("[HttpAdapter] Invoke handle_client connection {}".format(addr))
 
         # Handle request hook
         response = b""
         try:
-            if req.hook:
-                #
-                # TODO: handle for App hook here
-                #
-                response = b""
+            # 1. Đặt timeout cho socket để tránh treo thread nếu client im lặng
+            conn.settimeout(15.0)
+
+            raw_data = conn.recv(4096)
+            if not raw_data:
+                print(f"[HttpAdapter] Client {addr} closed connection cleanly (EOF)")
+                return
+
+            msg = raw_data.decode("utf-8", errors="replace")
+            req.prepare(msg, routes)
+
+            if not req.method or not req.path:
+                response = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request"
+            elif req.hook:
+                content = req.hook(req.headers, req.body)
+                if inspect.isawaitable(content):
+                    content = asyncio.run(content)
+                if isinstance(content, tuple):
+                    content = content[-1]
+                if isinstance(content, str):
+                    content = content.encode("utf-8")
+                resp._content = content
+                resp.headers["Content-Type"] = "application/json"
+                response = resp.build_response_header(req) + content
             else:
                 # Build response
                 response = resp.build_response(req)
+            response = response if isinstance(response, bytes) else response.encode("utf-8")
+            conn.sendall(response)
+        except socket.timeout:
+            print(f"[HttpAdapter] Socket timeout from {addr}")
+        except (BrokenPipeError, ConnectionResetError) as e:
+            print(f"[HttpAdapter] Client {addr} disconnected abruptly (Broken pipe / Reset): {e}")
+        except OSError as e:
+            print(f"[HttpAdapter] Socket OS error for {addr}: {e}")
         except Exception as e:
-            print("[HttpAdapter] Error building response: {}".format(e))
-            response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"
-
-        #print("[HttpAdapter] Response content {}".format(response))
-        conn.sendall(response)
-        conn.close()
+            print(f"[HttpAdapter] Error handling client {addr}: {e}")
+            try:
+                response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 21\r\nConnection: close\r\n\r\nInternal Server Error"
+                conn.sendall(response)
+            except OSError:
+                pass
+        finally:
+            # 5. Luôn đóng socket trong mọi trường hợp (tránh leak file descriptor)
+            try:
+                conn.close()
+            except OSError:
+                pass
 
     def handle_client_raw(self, raw_socket, conn_info, routes):
         """
@@ -199,123 +229,137 @@ class HttpAdapter:
         # Receive data using streaprous raw connection
         
         # data = run_conn_recv(raw_socket, conn_info)
-        data = _recv_full_http_raw(raw_socket, conn_info)
-        if not data:
-            print("[HttpAdapter] No data received or connection closed")
-            return
+        try:
+            data = _recv_full_http_raw(raw_socket, conn_info)
+            if not data:
+                print("[HttpAdapter] No data received or connection closed")
+                return
 
-        # Prepare request
-        if b"\r\n\r\n" in data:
-            head_bytes, body_bytes = data.split(b"\r\n\r\n", 1)
-            msg = head_bytes.decode("utf-8", errors="ignore") + "\r\n\r\n" + body_bytes.decode("utf-8", errors="replace")
-        else:
-            msg = data.decode("utf-8", errors="replace")
-
-        req.prepare(msg, routes)
-        
-        # Handle request hook
-        
-        # ======================== SECURITY ========================
-        # Decrypt incoming payload when Security Layer header is present
-        is_encrypted = (
-            (req.headers or {}).get(ENCRYPTED_HEADER.lower()) == "1"
-        )
-        decrypt_error = False
-        if is_encrypted and req.body:
-            try:
-                req.body = decrypt_payload(req.body).decode("utf-8")
-            except (InvalidToken, ValueError) as exc:
-                print(
-                    "[HttpAdapter] Decryption failed: {}".format(
-                        type(exc).__name__
-                    )
-                )
-                decrypt_error = True
-        # ==========================================================
-
-        # Handle request hook
-        # ======================== SECURITY ========================
-        if decrypt_error:
-            content = (
-                b'{"error": "Decryption failed: '
-                b'invalid key or tampered payload"}'
-            )
-            resp._content = content
-            resp.headers["Content-Type"] = "application/json"
-            resp.headers["Access-Control-Allow-Origin"] = "*"
-            header_bytes = resp.build_response_header(req).replace(
-                b"HTTP/1.1 200 OK",
-                b"HTTP/1.1 400 Bad Request",
-                1,
-            )
-            response = header_bytes + content
-        # ==========================================================
-        elif req.hook:
-            #
-            # TODO: handle for App hook here
-            #
-            content = req.hook(req.headers, req.body)
-            if inspect.isawaitable(content):
-                content = asyncio.run(content)
-
-            status_code = 200
-            extra_headers = {}
-            if isinstance(content, tuple):
-                if len(content) == 2:
-                    status_code, content = content
-                elif len(content) == 3:
-                    status_code, extra_headers, content = content
-
-            if isinstance(content, str):
-                content = content.encode("utf-8")
-            # ======================== SECURITY ========================
-            if is_encrypted and content:
-                content = encrypt_payload(content)
-                resp.headers[ENCRYPTED_HEADER] = "1"
-                resp.headers["Content-Type"] = "text/plain"
+            # Tách header và body bằng bytes để không bị UnicodeDecodeError khi truyền binary/file
+            if b"\r\n\r\n" in data:
+                head_bytes, raw_body_bytes = data.split(b"\r\n\r\n", 1)
+                msg = head_bytes.decode("utf-8", errors="ignore") + "\r\n\r\n" + raw_body_bytes.decode("utf-8", errors="replace")
             else:
-                resp.headers["Content-Type"] = "application/json"
+                head_bytes, raw_body_bytes = data, b""
+                msg = data.decode("utf-8", errors="replace")
+
+            # Prepare request
+            req.prepare(msg, routes)
+            req.body_bytes = raw_body_bytes
+
+            # ======================== SECURITY ========================
+            # Decrypt incoming payload when Security Layer header is present
+            is_encrypted = (
+                (req.headers or {}).get(ENCRYPTED_HEADER.lower()) == "1"
+            )
+            decrypt_error = False
+            if is_encrypted and req.body:
+                try:
+                    req.body = decrypt_payload(req.body).decode("utf-8")
+                except (InvalidToken, ValueError) as exc:
+                    print(
+                        "[HttpAdapter] Decryption failed: {}".format(
+                            type(exc).__name__
+                        )
+                    )
+                    decrypt_error = True
             # ==========================================================
-            resp._content = content
-            resp.headers["Access-Control-Allow-Origin"] = "*"
-            if isinstance(extra_headers, dict):
-                resp.headers.update(extra_headers)
-            header_bytes = resp.build_response_header(req)
-            if status_code != 200:
-                reason_map = {
-                    400: "Bad Request",
-                    401: "Unauthorized",
-                    404: "Not Found",
-                    500: "Internal Server Error",
-                }
-                reason = reason_map.get(status_code, "Error")
-                header_bytes = header_bytes.replace(
+
+            # Handle request hook
+            if not req.method or not req.path:
+                response = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request"
+            # ======================== SECURITY ========================
+            elif decrypt_error:
+                content = (
+                    b'{"error": "Decryption failed: '
+                    b'invalid key or tampered payload"}'
+                )
+                resp._content = content
+                resp.headers["Content-Type"] = "application/json"
+                resp.headers["Access-Control-Allow-Origin"] = "*"
+                header_bytes = resp.build_response_header(req).replace(
                     b"HTTP/1.1 200 OK",
-                    f"HTTP/1.1 {status_code} {reason}".encode("utf-8"),
+                    b"HTTP/1.1 400 Bad Request",
                     1,
                 )
-            response = header_bytes + content
+                response = header_bytes + content
+            # ==========================================================
+            elif req.hook:
+                content = req.hook(req.headers, req.body)
+                if inspect.isawaitable(content):
+                    content = asyncio.run(content)
+
+                status_code = 200
+                extra_headers = {}
+                if isinstance(content, tuple):
+                    if len(content) == 2:
+                        status_code, content = content
+                    elif len(content) == 3:
+                        status_code, extra_headers, content = content
+
+                if isinstance(content, str):
+                    content = content.encode("utf-8")
+                # ======================== SECURITY ========================
+                if is_encrypted and content:
+                    content = encrypt_payload(content)
+                    resp.headers[ENCRYPTED_HEADER] = "1"
+                    resp.headers["Content-Type"] = "text/plain"
+                else:
+                    resp.headers["Content-Type"] = "application/json"
+                # ==========================================================
+                resp._content = content
+                resp.headers["Access-Control-Allow-Origin"] = "*"
+                if isinstance(extra_headers, dict):
+                    resp.headers.update(extra_headers)
+                header_bytes = resp.build_response_header(req)
+                if status_code != 200:
+                    reason_map = {
+                        400: "Bad Request",
+                        401: "Unauthorized",
+                        404: "Not Found",
+                        500: "Internal Server Error",
+                    }
+                    reason = reason_map.get(status_code, "Error")
+                    header_bytes = header_bytes.replace(
+                        b"HTTP/1.1 200 OK",
+                        f"HTTP/1.1 {status_code} {reason}".encode("utf-8"),
+                        1,
+                    )
+                response = header_bytes + content
             # response = ""
-        else:
-            # Build response - returns bytes
-            response = resp.build_response(req)
+            else:
+                # Build response - returns bytes
+                response = resp.build_response(req)
         
         # Send response using streaprous raw connection
-        response = response if isinstance(response, bytes) else response.encode("utf-8")
-        print(f"[HttpAdapter] HTTP Response ({len(response)} bytes): {response[:200]}")
-        #
-        # TODO run_conn_send packet
-        # run_conn_send(..)
-        run_conn_send(raw_socket, conn_info, response)
-        # Wait longer to ensure response is transmitted, client processes it, and sends ACK
-        import time
-        time.sleep(0.1)
-        
-        # Close connection with FIN packet
-        #
-        # TODO run_conn_send packet
-        # close_connection(...)
-        close_connection(raw_socket, conn_info)
+            response = response if isinstance(response, bytes) else response.encode("utf-8")
+            print(f"[HttpAdapter] HTTP Response ({len(response)} bytes): {response[:200]}")
+            #
+            # TODO run_conn_send packet
+            # run_conn_send(..)
+            sent = run_conn_send(raw_socket, conn_info, response)
+            if sent < 0:
+                print(f"[HttpAdapter] Send aborted/failed for {conn_info.client_ip}:{conn_info.client_port}")
+        except (socket.timeout, TimeoutError) as e:
+            print(f"[HttpAdapter] Socket timeout for {conn_info.client_ip}:{conn_info.client_port}: {e}")
+        except (BrokenPipeError, ConnectionResetError, OSError) as e:
+            print(f"[HttpAdapter] Connection broken/reset for {conn_info.client_ip}:{conn_info.client_port}: {e}")
+        except Exception as e:
+            print(f"[HttpAdapter] Error handling raw client: {e}")
+            try:
+                err_resp = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 21\r\nConnection: close\r\n\r\nInternal Server Error"
+                run_conn_send(raw_socket, conn_info, err_resp)
+            except Exception:
+                pass
+        finally:
+            try:
+                # Close connection with FIN packet
+                #
+                # TODO run_conn_send packet
+                # close_connection(...)
+                close_connection(raw_socket, conn_info)
+            except Exception as e:
+                print(f"[HttpAdapter] Error closing connection: {e}")
 
     async def handle_client_coroutine(self, reader, writer):
         """
