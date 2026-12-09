@@ -24,6 +24,12 @@ from .request import Request
 from .response import Response
 from .dictionary import CaseInsensitiveDict
 
+from .security import (
+    ENCRYPTED_HEADER,
+    InvalidToken,
+    decrypt_payload,
+    encrypt_payload,
+)
 import asyncio
 import inspect
 import time
@@ -35,26 +41,32 @@ from streaprous_socket.streaprous_raw_connection import (
     close_connection
 )
 def _recv_full_http_raw(sock, conn_info) -> bytes:
-    buf = b""
+    buf = bytearray()
     while b"\r\n\r\n" not in buf:
         chunk = run_conn_recv(sock, conn_info)
         if not chunk:
-            return buf
-        buf += chunk
+            return bytes(buf)
+        buf.extend(chunk)
+    sep_idx = buf.index(b"\r\n\r\n")
+    head = bytes(buf[:sep_idx])
+    body = bytearray(buf[sep_idx + 4:])
 
-    head, body = buf.split(b"\r\n\r\n", 1)
     content_len = 0
     for line in head.decode("utf-8", errors="ignore").split("\r\n"):
         if line.lower().startswith("content-length:"):
-            content_len = int(line.split(":", 1)[1].strip() or 0)
+            try:
+                content_len = int(line.split(":", 1)[1].strip() or 0)
+            except ValueError:
+                content_len = 0
+            break
 
     while len(body) < content_len:
         chunk = run_conn_recv(sock, conn_info)
         if not chunk:
             break
-        body += chunk
+        body.extend(chunk)
 
-    return head + b"\r\n\r\n" + body
+    return head + b"\r\n\r\n" + bytes(body)
 class HttpAdapter:
     """
     A mutable :class:`HTTP adapter <HTTP adapter>` for managing client connections
@@ -193,11 +205,52 @@ class HttpAdapter:
             return
 
         # Prepare request
-        msg = data.decode("utf-8")
+        if b"\r\n\r\n" in data:
+            head_bytes, body_bytes = data.split(b"\r\n\r\n", 1)
+            msg = head_bytes.decode("utf-8", errors="ignore") + "\r\n\r\n" + body_bytes.decode("utf-8", errors="replace")
+        else:
+            msg = data.decode("utf-8", errors="replace")
+
         req.prepare(msg, routes)
         
         # Handle request hook
-        if req.hook:
+        
+        # ======================== SECURITY ========================
+        # Decrypt incoming payload when Security Layer header is present
+        is_encrypted = (
+            (req.headers or {}).get(ENCRYPTED_HEADER.lower()) == "1"
+        )
+        decrypt_error = False
+        if is_encrypted and req.body:
+            try:
+                req.body = decrypt_payload(req.body).decode("utf-8")
+            except (InvalidToken, ValueError) as exc:
+                print(
+                    "[HttpAdapter] Decryption failed: {}".format(
+                        type(exc).__name__
+                    )
+                )
+                decrypt_error = True
+        # ==========================================================
+
+        # Handle request hook
+        # ======================== SECURITY ========================
+        if decrypt_error:
+            content = (
+                b'{"error": "Decryption failed: '
+                b'invalid key or tampered payload"}'
+            )
+            resp._content = content
+            resp.headers["Content-Type"] = "application/json"
+            resp.headers["Access-Control-Allow-Origin"] = "*"
+            header_bytes = resp.build_response_header(req).replace(
+                b"HTTP/1.1 200 OK",
+                b"HTTP/1.1 400 Bad Request",
+                1,
+            )
+            response = header_bytes + content
+        # ==========================================================
+        elif req.hook:
             #
             # TODO: handle for App hook here
             #
@@ -215,8 +268,15 @@ class HttpAdapter:
 
             if isinstance(content, str):
                 content = content.encode("utf-8")
+            # ======================== SECURITY ========================
+            if is_encrypted and content:
+                content = encrypt_payload(content)
+                resp.headers[ENCRYPTED_HEADER] = "1"
+                resp.headers["Content-Type"] = "text/plain"
+            else:
+                resp.headers["Content-Type"] = "application/json"
+            # ==========================================================
             resp._content = content
-            resp.headers["Content-Type"] = "application/json"
             resp.headers["Access-Control-Allow-Origin"] = "*"
             if isinstance(extra_headers, dict):
                 resp.headers.update(extra_headers)
