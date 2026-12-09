@@ -137,7 +137,7 @@ def raw_connect(sock, local_ip: str, local_port: int, remote_ip: str, remote_por
 
 
 def raw_http_request(dst_ip: str, dst_port: int, method: str, path: str,
-                     payload: str = None, src_ip: str = None, timeout: float = 60.0, cookie: str=""):
+                     payload: str = None, src_ip: str = None, timeout: float = 15.0, cookie: str=""):
     local_ip = src_ip if (src_ip and src_ip != "0.0.0.0") else get_interface_ip()
     local_port = int(PEER_STATE["port"])
 
