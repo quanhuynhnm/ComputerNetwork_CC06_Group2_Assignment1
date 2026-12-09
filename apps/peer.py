@@ -5,6 +5,7 @@ import socket
 import struct
 import threading
 import time
+import secrets
 
 from apps import tracker
 from daemon import StreapRous
@@ -17,6 +18,7 @@ from daemon.security import (
     encrypt_payload,
 )
 # ==========================================================
+
 from streaprous_socket.streaprous_packet_dispatcher import (
     get_packet_queue,
     remove_packet_queue,
@@ -38,6 +40,7 @@ from streaprous_socket.streaprous_raw_connection import (
 
 app = StreapRous()
 lock = threading.Lock()
+
 PEER_STATE = {
     "username": "",
     "logged_in": False,
@@ -47,14 +50,39 @@ PEER_STATE = {
     "tracker_port": 9000,
     "cookie" : ""
 }
-
+FILE_STORE = {}  # {file_id: {"name": str, "type": str, "size": int, "data": str}}
 active_peers = {}                  # {username: {"username": str, "ip": str, "port": int}}
 connected_peers = {}               # {username: {"ip": str, "port": int}}
 channel_messages = {}              # {channel_name: [msg_obj, ...]}
 unread_counts = {}                 # {channel_name: int}
 channel_members = {}                 # {channel_name: [username, ...]}
 
+def _store_file_and_get_meta(file_obj) -> dict | None:
+    if not isinstance(file_obj, dict) or not file_obj.get("data"):
+        return None
+    file_id = str(file_obj.get("file_id") or secrets.token_hex(8))
+    meta = {
+        "file_id": file_id,
+        "name": str(file_obj.get("name") or "file.bin"),
+        "type": str(file_obj.get("type") or "application/octet-stream"),
+        "size": int(file_obj.get("size") or 0),
+    }
+    with lock:
+        FILE_STORE[file_id] = {**meta, "data": file_obj["data"]}
+    return meta
 
+
+@app.route("/get-file", methods=["POST"])
+def get_file(headers="guest", body="anonymous"):
+    data = parse_body(body)
+    file_id = str(data.get("file_id") or "").strip()
+    if not file_id:
+        return 400, _json_bytes({"error": "Missing file_id"})
+    with lock:
+        item = FILE_STORE.get(file_id)
+    if not item:
+        return 404, _json_bytes({"error": "File not found"})
+    return _json_bytes(item)
 def raw_connect(sock, local_ip: str, local_port: int, remote_ip: str, remote_port: int, timeout: float = 5.0):
     remote_key = (remote_ip, remote_port)
     q = get_packet_queue(remote_key)
@@ -109,7 +137,7 @@ def raw_connect(sock, local_ip: str, local_port: int, remote_ip: str, remote_por
 
 
 def raw_http_request(dst_ip: str, dst_port: int, method: str, path: str,
-                     payload: str = None, src_ip: str = None, timeout: float = 15.0, cookie: str=""):
+                     payload: str = None, src_ip: str = None, timeout: float = 60.0, cookie: str=""):
     local_ip = src_ip if (src_ip and src_ip != "0.0.0.0") else get_interface_ip()
     local_port = int(PEER_STATE["port"])
 
@@ -121,6 +149,7 @@ def raw_http_request(dst_ip: str, dst_port: int, method: str, path: str,
         # ======================== SECURITY ========================
         f"{ENCRYPTED_HEADER}: 1",
         # ==========================================================
+
     ]
     if cookie:
         req_lines.append(f"Cookie: {cookie}")
@@ -128,7 +157,6 @@ def raw_http_request(dst_ip: str, dst_port: int, method: str, path: str,
         # ======================== SECURITY ========================
         body_bytes = encrypt_payload(body_bytes)
         req_lines.append("Content-Type: text/plain")
-        # ==========================================================
         req_lines.append(f"Content-Length: {len(body_bytes)}")
     http_bytes = ("\r\n".join(req_lines) + "\r\n\r\n").encode("utf-8") + body_bytes
 
@@ -158,8 +186,7 @@ def raw_http_request(dst_ip: str, dst_port: int, method: str, path: str,
     for line in header_lines[1:]:
         if ":" in line:
             hk, hv = line.split(":", 1)
-            resp_headers[hk.strip().lower()] = hv.strip()
-
+            resp_headers[hk.strip().lower() ] = hv.strip()
     # ======================== SECURITY ========================
     if resp_headers.get(ENCRYPTED_HEADER.lower()) == "1" and resp_body:
         try:
@@ -172,6 +199,7 @@ def raw_http_request(dst_ip: str, dst_port: int, method: str, path: str,
             return 0, resp_headers, '{"error": "Failed to decrypt response"}'
     # ==========================================================
 
+    
     return status_code, resp_headers, resp_body.decode("utf-8", errors="replace")
 
 
@@ -391,37 +419,40 @@ def connect_peer(headers="guest", body="anonymous"):
     print(f"[Peer:{PEER_STATE['username']}] Connected P2P with {target_user} ({target_ip}:{target_port})")
     return _json_bytes({"peer": target_user})
 
-
 @app.route("/send-peer", methods=["POST"])
 @app.route("/send-peer/", methods=["POST"])
 def send_peer(headers="guest", body="anonymous"):
     data = parse_body(body)
-    channel = str(data.get("channel")).strip()
+    channel = str(data.get("channel") or "").strip()
     content = str(data.get("content") or data.get("message") or "").strip()
+    file_obj = data.get("file")
+    if not content and not file_obj:
+        return 400, _json_bytes({"error": "Empty content or file"})
 
-    if not content:
-        return 400, _json_bytes({"error": "Empty content"})
+    file_meta = _store_file_and_get_meta(file_obj)
 
     if data.get("incoming", False):
         sender = str(data.get("sender", "unknown"))
-        if channel.startswith("dm:"):
+        if channel.startswith("dm:") or not channel or channel == "None":
             channel = f"dm:{sender}"
         msg_obj = {
             "sender": sender,
             "channel": channel,
             "content": content,
             "timestamp": data.get("timestamp", time.strftime("%H:%M:%S")),
+            "file": file_meta,
         }
         with lock:
             channel_messages.setdefault(channel, []).append(msg_obj)
             unread_counts[channel] = unread_counts.get(channel, 0) + 1
-        print(f"[Peer:{PEER_STATE['username']}] [P2P Direct] #{channel} {sender}: {content}")
         return _json_bytes({"message": msg_obj})
 
     if not PEER_STATE["logged_in"]:
         return 401, _json_bytes({"error": "Login first"})
 
     target_user = str(data.get("target_user") or data.get("to") or "").strip()
+    if not channel or channel == "None":
+        channel = f"dm:{target_user}"
     with lock:
         target = connected_peers.get(target_user)
         if not target:
@@ -430,11 +461,13 @@ def send_peer(headers="guest", body="anonymous"):
             "sender": PEER_STATE["username"],
             "channel": channel,
             "content": content,
+            "file": file_meta,
             "timestamp": time.strftime("%H:%M:%S"),
         }
         channel_messages.setdefault(channel, []).append(msg_obj)
 
-    _send_p2p_async(target["ip"], target["port"], "/send-peer", {**msg_obj, "incoming": True})
+    p2p_file = {**file_meta, "data": file_obj["data"]} if file_meta else None
+    _send_p2p_async(target["ip"], target["port"], "/send-peer", {**msg_obj, "file": p2p_file, "incoming": True})
     return _json_bytes({"to": target_user, "message": msg_obj})
 
 
@@ -445,24 +478,29 @@ def broadcast_peer(headers="guest", body="anonymous"):
         return 401, _json_bytes({"error": "Login first"})
 
     data = parse_body(body)
-    channel = str(data.get("channel")).strip()
+    channel = str(data.get("channel") or "").strip()
     if not channel:
         return 400, _json_bytes({"error": "Select or join a channel first"})
     content = str(data.get("content") or data.get("message") or "").strip()
+    file_obj = data.get("file")
+    if not content and not file_obj:
+        return 400, _json_bytes({"error": "Empty content or file"})
 
-    if not content:
-        return 400, _json_bytes({"error": "Empty content"})
-    _sync_peer_list()
+    sync_res = _sync_peer_list()
+    if _is_failed(sync_res):
+        code = sync_res.get("_http_status") or 401
+        return code, _json_bytes({"error": sync_res.get("error", "Session expired, please login again")})
+
+    file_meta = _store_file_and_get_meta(file_obj)
     with lock:
         msg_obj = {
             "sender": PEER_STATE["username"],
             "channel": channel,
             "content": content,
+            "file": file_meta,
             "timestamp": time.strftime("%H:%M:%S"),
         }
         channel_messages.setdefault(channel, []).append(msg_obj)
-        # targets = list(connected_peers.items())
-        # member_list = tracker.channels.get(channel, [])
         member_list = channel_members.get(channel, [])
         targets = [
             (uname, connected_peers[uname])
@@ -470,14 +508,16 @@ def broadcast_peer(headers="guest", body="anonymous"):
             if uname != PEER_STATE["username"] and uname in connected_peers
         ]
 
-
+    p2p_file = {**file_meta, "data": file_obj["data"]} if file_meta else None
     sent_names = []
     for uname, target in targets:
         sent_names.append(uname)
-        _send_p2p_async(target["ip"], target["port"], "/send-peer", {**msg_obj, "incoming": True})
+        _send_p2p_async(target["ip"], target["port"], "/send-peer", {**msg_obj, "file": p2p_file, "incoming": True})
 
     return _json_bytes({"sent_to": sent_names, "message": msg_obj})
-
+# ---------------------------------------------------------------------------
+# 5. Các Route phục vụ Web UI cục bộ
+# ---------------------------------------------------------------------------
 
 @app.route("/ui/state", methods=["GET"])
 @app.route("/state", methods=["GET"])
@@ -508,11 +548,7 @@ def mark_read(headers="guest", body="anonymous"):
 
 
 def create_peer(port: int, tracker_ip: str, tracker_port: int, interface: str = None, server_ip: str = None):
-    # advertised_ip = server_ip
-    if server_ip and server_ip != "0.0.0.0":
-        advertised_ip = server_ip
-    else:
-        advertised_ip = get_interface_ip(interface)
+    advertised_ip = server_ip
     
     PEER_STATE.update({
         "username": "",
