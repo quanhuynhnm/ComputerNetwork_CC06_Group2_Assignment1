@@ -16,6 +16,7 @@
     input[type="text"], input[type="password"] { width: 100%; padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 14px; }
     button { cursor: pointer; border: none; border-radius: 6px; padding: 7px 12px; font-size: 13px; background: #2563eb; color: #fff; }
     button:hover { background: #1d4ed8; }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
     button.sec { background: #e5e7eb; color: #111827; }
     button.sec:hover { background: #d1d5db; }
     #chatView { flex: 1; display: none; min-height: 0; }
@@ -34,9 +35,7 @@
     .msg { background: #fff; border: 1px solid #e5e7eb; padding: 8px 12px; border-radius: 8px; max-width: 78%; word-wrap: break-word; }
     .msg.mine { align-self: flex-end; background: #eff6ff; border-color: #bfdbfe; }
     .msg-meta { font-size: 11px; color: #6b7280; margin-bottom: 3px; }
-    .file-box { margin-top: 6px; padding: 6px 8px; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 6px; display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 12px; }
-    .file-preview { background: #eff6ff; border-top: 1px solid #bfdbfe; padding: 6px 14px; display: none; justify-content: space-between; align-items: center; font-size: 12px; color: #1e40af; }
-    .composer { background: #fff; border-top: 1px solid #e5e7eb; padding: 10px 14px; display: flex; gap: 8px; align-items: center; }
+    .composer { background: #fff; border-top: 1px solid #e5e7eb; padding: 10px 14px; display: flex; gap: 8px; }
     .status { font-size: 12px; color: #4b5563; }
     .status.err { color: #dc2626; font-weight: 600; }
   </style>
@@ -58,7 +57,7 @@
       <input id="loginPass" type="password" placeholder="Enter password"
              onkeydown="if (event.key === 'Enter') doLogin()">
     </div>
-    <button style="width:100%;" onclick="doLogin()">Login &amp; Register Peer</button>
+    <button id="loginBtn" style="width:100%;" onclick="doLogin()">Login &amp; Register Peer</button>
     <p id="loginStatus" class="status err"></p>
   </section>
 
@@ -83,7 +82,7 @@
         <div>
           <div class="sec-title">
             <span>Tracker Peers</span>
-            <button class="sec" onclick="refreshDirectory()">Refresh</button>
+            <button id="refreshBtn" class="sec" onclick="refreshDirectory()">Refresh</button>
           </div>
           <div id="peerList"></div>
         </div>
@@ -95,13 +94,10 @@
           <span id="statusMsg" class="status">Ready</span>
         </div>
         <div id="msgBox"></div>
-        <div id="filePreview" class="file-preview">
-          <span id="filePreviewName"></span>
-          <button class="sec" style="padding:2px 8px; font-size:11px;" onclick="clearFile()">Remove</button>
-        </div>
         <div class="composer">
-          <input id="fileInput" type="file" style="display:none;" onchange="onFileSelected(event)">
-          <button class="sec" onclick="document.getElementById('fileInput').click()" title="Attach file">File</button>
+          <input id="fileInput" type="file" style="display:none" onchange="onFilePicked()">
+          <button type="button" class="sec" onclick="document.getElementById('fileInput').click()">Attach</button>
+          <span id="fileNameTag" class="status" style="align-self:center; white-space:nowrap;"></span>
           <input id="msgInput" type="text" placeholder="Type message and press Enter..."
                  onkeydown="if (event.key === 'Enter') sendMessage()">
           <button onclick="sendMessage()">Send</button>
@@ -113,9 +109,11 @@
   <script>
     let activeConv = "";
     let lastState = null;
-    let trackerChannels = [];
-    let pendingFile = null;
     let isPolling = false;
+    let pendingLoad = false;
+    let pendingForceScroll = false;
+    let isLoggingIn = false;
+    let isSyncingTracker = false;
     let wasLoggedIn = false;
 
     function esc(s) {
@@ -123,22 +121,16 @@
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#39;");
-    }
-
-    function formatSize(bytes) {
-      if (!bytes) return "0 B";
-      const units = ["B", "KB", "MB", "GB"];
-      const idx = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
-      return (bytes / Math.pow(1024, idx)).toFixed(idx === 0 ? 0 : 1) + " " + units[idx];
+        .replace(/"/g, "&quot;");
     }
 
     function handleSessionExpired(reason = "Session expired. Please log in again.") {
       activeConv = "";
       wasLoggedIn = false;
-      trackerChannels = [];
-      clearFile();
+      if (lastState) {
+        lastState.logged_in = false;
+      }
+      document.getElementById("identityBar").textContent = "Not logged in";
       document.getElementById("loginPass").value = "";
       document.getElementById("loginStatus").textContent = reason;
       document.getElementById("loginView").style.display = "block";
@@ -181,9 +173,12 @@
     }
 
     async function doLogin() {
+      if (isLoggingIn) return;
       const username = document.getElementById("loginUser").value.trim();
       const password = document.getElementById("loginPass").value;
       const msgEl = document.getElementById("loginStatus");
+      const btn = document.getElementById("loginBtn");
+
       if (!username) {
         msgEl.textContent = "Username is required";
         return;
@@ -192,29 +187,58 @@
         msgEl.textContent = "Password is required";
         return;
       }
+
+      isLoggingIn = true;
+      btn.disabled = true;
       msgEl.textContent = "Logging in...";
-      const res = await api("/login", "POST", { username, password });
-      if (!res.ok) {
-        msgEl.textContent = res.error || "Login failed";
-        return;
+
+      try {
+        const res = await api("/login", "POST", { username, password });
+        if (!res.ok) {
+          msgEl.textContent = res.error || "Login failed";
+          return;
+        }
+        msgEl.textContent = "";
+      } finally {
+        isLoggingIn = false;
+        btn.disabled = false;
       }
-      msgEl.textContent = "";
-      await refreshDirectory();
+
+      await loadState(true);
     }
 
     async function refreshDirectory() {
+      if (isSyncingTracker || isLoggingIn) return;
+      const btn = document.getElementById("refreshBtn");
+      isSyncingTracker = true;
+      btn.disabled = true;
       setStatus("Fetching peer directory...");
-      const res = await api("/get-list", "GET");
-      if (!res.ok) {
-        setStatus(res.error || "Failed to fetch peers", true);
-        return;
+      try {
+        const res = await api("/get-list", "GET");
+        if (!res.ok) {
+          setStatus(res.error || "Failed to fetch peers", true);
+          return;
+        }
+        const peers = Array.isArray(res.peers) ? res.peers : [];
+        setStatus(`Synced ${peers.length} peer(s) from Tracker`);
+        await loadState(false);
+      } finally {
+        isSyncingTracker = false;
+        btn.disabled = false;
       }
-      const peers = Array.isArray(res.peers) ? res.peers : [];
-      trackerChannels = res.channels && typeof res.channels === "object"
-        ? Object.keys(res.channels)
-        : [];
-      setStatus(`Synced ${peers.length} peer(s) from Tracker`);
-      await loadState(false);
+    }
+
+    async function syncTrackerBackground() {
+      if (!lastState || !lastState.logged_in || isLoggingIn || isSyncingTracker) return;
+      isSyncingTracker = true;
+      try {
+        const res = await api("/get-list", "GET");
+        if (res.ok) {
+          await loadState(false);
+        }
+      } finally {
+        isSyncingTracker = false;
+      }
     }
 
     async function joinChannel(chName = null) {
@@ -252,92 +276,6 @@
       render(true);
     }
 
-    function onFileSelected(event) {
-      const file = event.target.files[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = () => {
-        const base64Data = String(reader.result || "").split(",")[1] || "";
-        pendingFile = {
-          name: file.name,
-          type: file.type || "application/octet-stream",
-          size: file.size,
-          data: base64Data,
-        };
-        document.getElementById("filePreviewName").textContent = `Attached: ${file.name} (${formatSize(file.size)})`;
-        document.getElementById("filePreview").style.display = "flex";
-      };
-      reader.readAsDataURL(file);
-    }
-
-    function clearFile() {
-      pendingFile = null;
-      const fileInput = document.getElementById("fileInput");
-      if (fileInput) fileInput.value = "";
-      const preview = document.getElementById("filePreview");
-      if (preview) preview.style.display = "none";
-    }
-
-    async function downloadFile(fileId, fallbackName) {
-      setStatus(`Downloading ${fallbackName || fileId}...`);
-      const res = await api("/get-file", "POST", { file_id: fileId });
-      if (!res.ok || !res.data) {
-        setStatus(res.error || "Failed to download file", true);
-        return;
-      }
-      const bin = atob(res.data);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) {
-        bytes[i] = bin.charCodeAt(i);
-      }
-      const blob = new Blob([bytes], { type: res.type || "application/octet-stream" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = res.name || fallbackName || "file.bin";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-      setStatus(`Downloaded ${res.name || fallbackName}`);
-    }
-
-    async function sendMessage() {
-      if (!activeConv) {
-        setStatus("Join a channel or select a DM first", true);
-        return;
-      }
-      const input = document.getElementById("msgInput");
-      const text = input.value.trim();
-      if (!text && !pendingFile) return;
-
-      const body = { channel: activeConv, content: text };
-      if (pendingFile) {
-        body.file = pendingFile;
-      }
-
-      let res;
-      if (activeConv.startsWith("dm:")) {
-        const target = activeConv.slice(3);
-        res = await api("/send-peer", "POST", { target_user: target, ...body });
-      } else {
-        res = await api("/broadcast-peer", "POST", body);
-      }
-
-      if (!res.ok) {
-        setStatus(res.error || "Send failed", true);
-        return;
-      }
-      input.value = "";
-      clearFile();
-      if (Array.isArray(res.sent_to)) {
-        setStatus(`Sent to: ${res.sent_to.join(", ") || "local only"}`);
-      } else {
-        setStatus(`Sent DM to ${res.to || activeConv.slice(3)}`);
-      }
-      await loadState(true);
-    }
-
     function render(forceScroll = false) {
       const st = lastState;
       if (!st) return;
@@ -358,23 +296,16 @@
       wasLoggedIn = true;
 
       const unread = st.unread || {};
-      const joinedChannels = new Set(st.channels || []);
-      const allChannels = new Set([...joinedChannels, ...trackerChannels]);
+      const chNames = new Set(st.channels || []);
 
-      const chHtml = [...allChannels]
+      const chHtml = [...chNames]
         .sort((a, b) => a.localeCompare(b))
         .map(ch => {
-          const isJoined = joinedChannels.has(ch);
           const cnt = unread[ch] || 0;
           const active = activeConv === ch ? "active" : "";
-          const rightSide = isJoined
-            ? (cnt > 0 ? `<span class="badge">${cnt}</span>` : "")
-            : `<button class="sec" style="padding:2px 8px; font-size:11px;" onclick="event.stopPropagation(); joinChannel('${esc(ch)}')">Join</button>`;
-          const onClickAttr = isJoined
-            ? `onclick="selectConv('${esc(ch)}')"`
-            : `onclick="joinChannel('${esc(ch)}')"`;
-          return `<div class="item ${active}" ${onClickAttr}>
-            <span># ${esc(ch)}</span>${rightSide}
+          const badge = cnt > 0 ? `<span class="badge">${cnt}</span>` : "";
+          return `<div class="item ${active}" onclick="selectConv('${esc(ch)}')">
+            <span># ${esc(ch)}</span>${badge}
           </div>`;
         }).join("");
       document.getElementById("channelList").innerHTML = chHtml;
@@ -422,43 +353,196 @@
         const msgs = (st.messages && st.messages[activeConv]) || [];
         box.innerHTML = msgs.map(m => {
           const cls = m.sender === st.username ? "msg mine" : "msg";
-          const fileHtml = m.file && m.file.file_id
-            ? `<div class="file-box">
-                <span>${esc(m.file.name)} (${formatSize(m.file.size)})</span>
-                <button class="sec" style="padding:3px 8px; font-size:11px;" onclick="downloadFile('${esc(m.file.file_id)}', '${esc(m.file.name)}')">Download</button>
-              </div>`
-            : "";
+          const textHtml = m.content ? `<div>${esc(m.content)}</div>` : "";
+          let fileHtml = "";
+          if (m.file && m.file.file_id) {
+            const sizeKb = Math.max(1, Math.ceil((m.file.size || 0) / 1024));
+            const isImg = (m.file.type || "").startsWith("image/");
+            const cachedUrl = fileCache[m.file.file_id];
+            let previewHtml = "";
+            if (isImg) {
+              previewHtml = cachedUrl
+                ? `<div style="margin-top:6px;"><img src="${esc(cachedUrl)}" style="max-width:240px; max-height:180px; border-radius:6px; display:block;"></div>`
+                : `<div style="margin-top:6px;"><button type="button" class="sec" onclick="previewImage('${esc(m.file.file_id)}', this)">Preview Image</button></div>`;
+            }
+            fileHtml = `<div style="margin-top:4px;">
+              <button type="button" class="sec" onclick="downloadFile('${esc(m.file.file_id)}', '${esc(m.file.name)}')">
+                &#128206; Download ${esc(m.file.name)} (${sizeKb} KB)
+              </button>
+              ${previewHtml}
+            </div>`;
+          }
           return `<div class="${cls}">
             <div class="msg-meta"><b>${esc(m.sender)}</b> &middot; ${esc(m.timestamp || "")}</div>
-            ${m.content ? `<div>${esc(m.content)}</div>` : ""}
+            ${textHtml}
             ${fileHtml}
           </div>`;
         }).join("") || `<div class="status">No messages yet.</div>`;
+      }
 
-        if (forceScroll || nearBottom) {
-          box.scrollTop = box.scrollHeight;
-        }
+      if (forceScroll || nearBottom) {
+        box.scrollTop = box.scrollHeight;
       }
     }
 
     async function loadState(forceScroll = false) {
-      if (isPolling) return;
+      if (isLoggingIn) return;
+      if (isPolling) {
+        pendingLoad = true;
+        pendingForceScroll = pendingForceScroll || forceScroll;
+        return;
+      }
       isPolling = true;
       try {
         const res = await api("/state", "GET");
         if (!res.ok) return;
+
         lastState = res;
+        let needMarkRead = false;
         if (res.logged_in && activeConv && res.unread && res.unread[activeConv] > 0) {
           res.unread[activeConv] = 0;
-          await api("/read", "POST", { channel: activeConv });
+          needMarkRead = true;
         }
         render(forceScroll);
+
+        if (needMarkRead) {
+          await api("/read", "POST", { channel: activeConv });
+        }
       } finally {
         isPolling = false;
+        if (pendingLoad && !isLoggingIn) {
+          const nextForce = pendingForceScroll;
+          pendingLoad = false;
+          pendingForceScroll = false;
+          loadState(nextForce);
+        }
       }
     }
 
+    const MAX_FILE_BYTES = 200 * 1024 * 1024;
+    const fileCache = {};
+
+    async function fetchFileData(fileId) {
+      if (fileCache[fileId]) return fileCache[fileId];
+      setStatus("Downloading file...");
+      const res = await api("/get-file", "POST", { file_id: fileId });
+      if (!res.ok || !res.data) {
+        setStatus(res.error || "Failed to download file", true);
+        return null;
+      }
+      fileCache[fileId] = res.data;
+      setStatus("Ready");
+      return res.data;
+    }
+
+    async function downloadFile(fileId, fileName) {
+      const dataUrl = await fetchFileData(fileId);
+      if (!dataUrl) return;
+      const a = document.createElement("a");
+      a.href = dataUrl;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+
+    async function previewImage(fileId, btnEl) {
+      const dataUrl = await fetchFileData(fileId);
+      if (!dataUrl) return;
+      const img = document.createElement("img");
+      img.src = dataUrl;
+      img.style.cssText = "max-width:240px; max-height:180px; border-radius:6px; display:block; margin-top:6px;";
+      btnEl.replaceWith(img);
+    }
+
+    function onFilePicked() {
+      const file = document.getElementById("fileInput").files[0];
+      const tag = document.getElementById("fileNameTag");
+      if (!file) {
+        tag.textContent = "";
+        return;
+      }
+      if (file.size > MAX_FILE_BYTES) {
+        setStatus("File too large (max 200MB)", true);
+        document.getElementById("fileInput").value = "";
+        tag.textContent = "";
+        return;
+      }
+      tag.textContent = `${file.name} (${Math.ceil(file.size / 1024)} KB)`;
+    }
+
+    function readFileAsDataURL(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(new Error("Failed to read file"));
+        reader.readAsDataURL(file);
+      });
+    }
+
+    async function sendMessage() {
+      if (!activeConv) {
+        setStatus("Select or join a channel first", true);
+        return;
+      }
+      const input = document.getElementById("msgInput");
+      const fileInput = document.getElementById("fileInput");
+      const text = input.value.trim();
+      const pickedFile = fileInput.files[0] || null;
+      if (!text && !pickedFile) return;
+
+      let filePayload = null;
+      if (pickedFile) {
+        setStatus(`Encoding ${pickedFile.name}...`);
+        try {
+          const dataUrl = await readFileAsDataURL(pickedFile);
+          filePayload = {
+            name: pickedFile.name,
+            type: pickedFile.type || "application/octet-stream",
+            size: pickedFile.size,
+            data: dataUrl,
+          };
+        } catch (err) {
+          setStatus(err.message, true);
+          return;
+        }
+      }
+
+      let res;
+      if (activeConv.startsWith("dm:")) {
+        const target = activeConv.slice(3);
+        res = await api("/send-peer", "POST", {
+          target_user: target,
+          channel: activeConv,
+          content: text,
+          file: filePayload,
+        });
+      } else {
+        res = await api("/broadcast-peer", "POST", {
+          channel: activeConv,
+          content: text,
+          file: filePayload,
+        });
+      }
+
+      if (!res.ok) {
+        setStatus(res.error || "Send failed", true);
+        return;
+      }
+      input.value = "";
+      fileInput.value = "";
+      document.getElementById("fileNameTag").textContent = "";
+
+      if (Array.isArray(res.sent_to)) {
+        setStatus(`Sent to: ${res.sent_to.join(", ") || "local only"}`);
+      } else {
+        setStatus(`Sent DM to ${res.to || activeConv.slice(3)}`);
+      }
+      await loadState(true);
+    }
+
     setInterval(() => loadState(false), 2500);
+    setInterval(syncTrackerBackground, 20000);
     loadState(true);
   </script>
 </body>
