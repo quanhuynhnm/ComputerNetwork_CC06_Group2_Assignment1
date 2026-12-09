@@ -42,6 +42,8 @@ def get_session_user(headers) -> str:
         if not sess:
             return None
         if time.time() > sess["expires_at"]:
+            username = sess["username"]
+            del active_peers[username]
             del SESSIONS[sid]
             return None
         return sess["username"]
