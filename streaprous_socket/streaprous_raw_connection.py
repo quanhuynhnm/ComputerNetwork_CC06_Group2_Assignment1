@@ -1062,11 +1062,12 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
                     s.sendto(ip_header + ack_packet, (client_ip, 0))
                                     
                     with connections_lock:
-                        connections[client_key] = session._replace(
-                                state="CLOSE_WAIT",
-                                client_seq=next_ack,
-                                last_activity=time.time()
-                            )
+                        if client_key in connections:
+                            connections[client_key] = session._replace(
+                                    state="CLOSE_WAIT",
+                                    client_seq=next_ack,
+                                    last_activity=time.time()
+                                )
                     return -1
 
                 if rst_flag:
@@ -1328,29 +1329,134 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
         return -1
 
 
-def close_connection(s: socket.socket, conn_info: conn_struct):
-    """Close a specific connection by sending FIN and removing from connection table."""
+def close_connection(s: socket.socket, conn_info: conn_struct, wait_timeout: float = INITIAL_SEC):
+    # Close TCP connection (Passive CLOSE_WAIT/LAST_ACK & Active FIN_WAIT_1/2).
     client_ip = conn_info.client_ip
     client_port = conn_info.client_port
     client_key = (client_ip, client_port)
     listen_ip = conn_info.server_ip
     listen_port = conn_info.server_port
-    
-    with connections_lock:
-        if client_key in connections:
-            session = connections[client_key]
-            # Send FIN packet
-            fin_packet = build_tcp_packet(listen_ip, client_ip, listen_port, client_port,
-                                          seq=session.server_seq, ack_seq=session.client_seq + 1, ack=1, fin=1, window = get_local_rwnd(recv_buffers, client_key))
-            ip_header = build_ip_header(listen_ip, client_ip, socket.IPPROTO_TCP, len(fin_packet))
-            s.sendto(ip_header + fin_packet, (client_ip, 0))
-            print(f"[Streap_raw] run_conn_send: Send FIN to {client_ip}:{client_port}")
-            del connections[client_key]
-    
-    # Clean up packet queue
-    remove_packet_queue(client_key)
-    recv_buffers.pop(client_key, None)
 
+    # Kiểm tra kết nối còn tồn tại không (nếu đã bị RST xóa từ trước thì thoát êm, không gửi FIN)
+    with connections_lock:
+        session = connections.get(client_key)
+        if session is None:
+            recv_buffers.pop(client_key, None)
+        else:
+            local_rwnd = get_local_rwnd(recv_buffers, client_key)
+
+    if session is None:
+        remove_packet_queue(client_key)
+        return
+
+    packet_queue = get_packet_queue(client_key)
+
+    try:
+        # 1. ESTABLISHED, đọc queue check peer đã gửi FIN hoặc RST
+        peer_rst = False
+        if session.state == "ESTABLISHED":
+            while True:
+                try:
+                    packet, _ = packet_queue.get_nowait()
+                except queue.Empty:
+                    break
+
+                ihl = (packet[0] & 0x0F) * 4
+                tcp_packet = packet[ihl:]
+                if len(tcp_packet) < 20:
+                    continue
+                tcph = struct.unpack('!HHLLBBHHH', tcp_packet[:20])
+                if tcph[1] != listen_port or tcph[0] != client_port:
+                    continue
+                if tcph[5] & 0x04:  # RST -> hủy luôn, không gửi FIN
+                    peer_rst = True
+                    break
+                if tcph[5] & 0x01:  # Peer đã gửi FIN -> sang CLOSE_WAIT, client_seq = pkt_seq + 1
+                    with connections_lock:
+                        if client_key in connections:
+                            session = connections[client_key]._replace(
+                                state="CLOSE_WAIT",
+                                client_seq=tcph[2] + 1,
+                                last_activity=time.time()
+                            )
+                            connections[client_key] = session
+
+        if peer_rst:
+            return
+
+        # 2. Gửi FIN+ACK
+        my_fin_seq = session.server_seq
+        expected_fin_ack = my_fin_seq + 1
+        closing_state = "LAST_ACK" if session.state == "CLOSE_WAIT" else "FIN_WAIT_1"
+
+        with connections_lock:
+            if client_key in connections:
+                session = connections[client_key]._replace(
+                    state=closing_state,
+                    server_seq=expected_fin_ack,
+                    last_activity=time.time()
+                )
+                connections[client_key] = session
+
+        fin_packet = build_tcp_packet(
+            listen_ip, client_ip, listen_port, client_port,
+            seq=my_fin_seq, ack_seq=session.client_seq, ack=1, fin=1, window=local_rwnd
+        )
+        ip_header = build_ip_header(listen_ip, client_ip, socket.IPPROTO_TCP, len(fin_packet))
+        s.sendto(ip_header + fin_packet, (client_ip, 0))
+        print(f"[Streap_raw] close_connection ({closing_state}): Sent FIN+ACK (Seq={my_fin_seq}, Ack={session.client_seq})")
+
+        # 3. Chờ gói cuối (tối đa wait_timeout = 1s)
+        deadline = time.time() + wait_timeout
+        while time.time() < deadline:
+            try:
+                packet, _ = packet_queue.get(timeout=0.05)
+            except queue.Empty:
+                continue
+
+            ihl = (packet[0] & 0x0F) * 4
+            tcp_packet = packet[ihl:]
+            if len(tcp_packet) < 20:
+                continue
+            tcph = struct.unpack('!HHLLBBHHH', tcp_packet[:20])
+            if tcph[1] != listen_port or tcph[0] != client_port:
+                continue
+            pkt_seq, pkt_ack, flags = tcph[2], tcph[3], tcph[5]
+
+            if flags & 0x04:  # RST
+                break
+
+            if closing_state == "LAST_ACK":
+                # Passive close: nhận ACK cho FIN của mình -> CLOSED
+                if (flags & 0x10) and pkt_ack == expected_fin_ack:
+                    break
+            else:
+                # Active close:
+                # Nếu nhận pure ACK cho FIN của mình -> FIN_WAIT_1 -> FIN_WAIT_2
+                if (flags & 0x10) and pkt_ack == expected_fin_ack and not (flags & 0x01):
+                    with connections_lock:
+                        if client_key in connections:
+                            connections[client_key] = connections[client_key]._replace(
+                                state="FIN_WAIT_2",
+                                last_activity=time.time()
+                            )
+                # Nhận FIN từ peer (sau ACK hoặc nhận FIN+ACK) -> gửi final ACK -> CLOSED
+                if flags & 0x01:
+                    final_ack = build_tcp_packet(
+                        listen_ip, client_ip, listen_port, client_port,
+                        seq=expected_fin_ack, ack_seq=pkt_seq + 1, ack=1, window=local_rwnd
+                    )
+                    ip_header = build_ip_header(listen_ip, client_ip, socket.IPPROTO_TCP, len(final_ack))
+                    s.sendto(ip_header + final_ack, (client_ip, 0))
+                    print(f"[Streap_raw] close_connection (Active): Sent final ACK (Seq={expected_fin_ack}, Ack={pkt_seq + 1})")
+                    break
+
+    finally:
+        # 4. Giải phóng 3 bảng
+        with connections_lock:
+            connections.pop(client_key, None)
+            recv_buffers.pop(client_key, None)
+        remove_packet_queue(client_key)
 
 def close_all_connections():
     """Close all connections and clean up."""
