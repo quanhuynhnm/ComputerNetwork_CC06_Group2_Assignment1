@@ -10,7 +10,7 @@ app = StreapRous()
 state_lock = threading.Lock()
 USERS = {"alice": "123", "bob": "123", "charlie": "123"}
 SESSIONS = {}
-SESSION_TIME = 300
+SESSION_TIME = 500
 active_peers = {}
 channels = {
     # "general": set()
@@ -42,6 +42,8 @@ def get_session_user(headers) -> str:
         if not sess:
             return None
         if time.time() > sess["expires_at"]:
+            username = sess["username"]
+            del active_peers[username]
             del SESSIONS[sid]
             return None
         return sess["username"]
