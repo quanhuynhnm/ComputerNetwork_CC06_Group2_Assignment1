@@ -40,6 +40,9 @@ from streaprous_socket.streaprous_raw_connection import (
 app = StreapRous()
 lock = threading.Lock()
 net_lock = threading.Lock()
+_target_locks = {}
+_target_locks_guard = threading.Lock()
+
 PEER_STATE = {
     "username": "",
     "logged_in": False,
@@ -47,14 +50,23 @@ PEER_STATE = {
     "port": 8001,
     "tracker_ip": "0.0.0.0",
     "tracker_port": 9000,
-    "cookie" : ""
+    "cookie": ""
 }
-FILE_STORE = {}  # {file_id: {"name": str, "type": str, "size": int, "data": str}}
-active_peers = {}                  # {username: {"username": str, "ip": str, "port": int}}
-connected_peers = {}               # {username: {"ip": str, "port": int}}
-channel_messages = {}              # {channel_name: [msg_obj, ...]}
-unread_counts = {}                 # {channel_name: int}
-channel_members = {}                 # {channel_name: [username, ...]}
+FILE_STORE = {}       # {file_id: {"name": str, "type": str, "size": int, "data": str}}
+active_peers = {}     # {username: {"username": str, "ip": str, "port": int}}
+connected_peers = {}  # {username: {"ip": str, "port": int}}
+channel_messages = {} # {channel_name: [msg_obj, ...]}
+unread_counts = {}    # {channel_name: int}
+channel_members = {}  # {channel_name: [username, ...]}
+
+
+def _get_target_lock(dst_ip: str, dst_port: int) -> threading.Lock:
+    key = (dst_ip, int(dst_port))
+    with _target_locks_guard:
+        if key not in _target_locks:
+            _target_locks[key] = threading.Lock()
+        return _target_locks[key]
+
 
 def _store_file_and_get_meta(file_obj) -> dict | None:
     if not isinstance(file_obj, dict) or not file_obj.get("data"):
@@ -82,33 +94,75 @@ def get_file(headers="guest", body="anonymous"):
     if not item:
         return 404, _json_bytes({"error": "File not found"})
     return _json_bytes(item)
-def raw_connect(sock, local_ip: str, local_port: int, remote_ip: str, remote_port: int, timeout: float = 5.0):
+
+
+def raw_connect(
+    sock,
+    local_ip: str,
+    local_port: int,
+    remote_ip: str,
+    remote_port: int,
+    timeout: float = 8.0,
+    syn_retry_interval: float = 0.4,
+):
     remote_key = (remote_ip, remote_port)
     q = get_packet_queue(remote_key)
-    local_seq = random.randint(1000, 0xFFFF)
 
-    syn_pkt = build_tcp_packet(local_ip, remote_ip, local_port, remote_port, seq=local_seq, ack_seq=0, syn=1)
+    # Drain any stale packets left in queue from a previous connection
+    while True:
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            break
+
+    local_seq = random.randint(1000, 0xFFFF)
+    syn_pkt = build_tcp_packet(
+        local_ip, remote_ip, local_port, remote_port, seq=local_seq, ack_seq=0, syn=1
+    )
+    syn_frame = (
+        build_ip_header(local_ip, remote_ip, socket.IPPROTO_TCP, len(syn_pkt)) + syn_pkt
+    )
     try:
-        sock.sendto(build_ip_header(local_ip, remote_ip, socket.IPPROTO_TCP, len(syn_pkt)) + syn_pkt, (remote_ip, 0))
+        sock.sendto(syn_frame, (remote_ip, 0))
     except OSError as e:
         print(f"[Peer] raw_connect: Failed to send SYN to {remote_ip}:{remote_port}: {e}")
         remove_packet_queue(remote_key)
         return None
+    last_syn_sent = time.time()
 
     deadline = time.time() + timeout
     remote_seq = None
     remote_win = 65535
     while time.time() < deadline:
+        now = time.time()
+        if now - last_syn_sent >= syn_retry_interval:
+            try:
+                sock.sendto(syn_frame, (remote_ip, 0))
+            except OSError as e:
+                print(f"[Peer] raw_connect: Failed to retry SYN to {remote_ip}:{remote_port}: {e}")
+                remove_packet_queue(remote_key)
+                return None
+            last_syn_sent = now
+
+        wait_time = min(0.2, max(0.05, deadline - now))
         try:
-            pkt, _ = q.get(timeout=0.3)
+            pkt, _ = q.get(timeout=wait_time)
         except queue.Empty:
+            continue
+
+        if len(pkt) < 20:
             continue
         ihl = (pkt[0] & 0x0F) * 4
         if len(pkt) < ihl + 20:
             continue
         tcph = struct.unpack("!HHLLBBHHH", pkt[ihl:ihl + 20])
         flags = tcph[5]
-        if tcph[0] == remote_port and tcph[1] == local_port and (flags & 0x12) == 0x12 and tcph[3] == local_seq + 1:
+        if (
+            tcph[0] == remote_port
+            and tcph[1] == local_port
+            and (flags & 0x12) == 0x12
+            and tcph[3] == local_seq + 1
+        ):
             remote_seq = tcph[2]
             remote_win = tcph[6]
             break
@@ -119,9 +173,14 @@ def raw_connect(sock, local_ip: str, local_port: int, remote_ip: str, remote_por
 
     local_seq += 1
     remote_next_seq = remote_seq + 1
-    ack_pkt = build_tcp_packet(local_ip, remote_ip, local_port, remote_port, seq=local_seq, ack_seq=remote_next_seq, ack=1)
+    ack_pkt = build_tcp_packet(
+        local_ip, remote_ip, local_port, remote_port, seq=local_seq, ack_seq=remote_next_seq, ack=1
+    )
     try:
-        sock.sendto(build_ip_header(local_ip, remote_ip, socket.IPPROTO_TCP, len(ack_pkt)) + ack_pkt, (remote_ip, 0))
+        sock.sendto(
+            build_ip_header(local_ip, remote_ip, socket.IPPROTO_TCP, len(ack_pkt)) + ack_pkt,
+            (remote_ip, 0),
+        )
     except OSError as e:
         print(f"[Peer] raw_connect: Failed to send final ACK to {remote_ip}:{remote_port}: {e}")
         remove_packet_queue(remote_key)
@@ -144,11 +203,16 @@ def raw_connect(sock, local_ip: str, local_port: int, remote_ip: str, remote_por
     return session
 
 
-
-
-
-def raw_http_request(dst_ip: str, dst_port: int, method: str, path: str,
-                     payload: str = None, src_ip: str = None, timeout: float = 15.0, cookie: str=""):
+def raw_http_request(
+    dst_ip: str,
+    dst_port: int,
+    method: str,
+    path: str,
+    payload: str = None,
+    src_ip: str = None,
+    timeout: float = 8.0,
+    cookie: str = "",
+):
     local_ip = src_ip if (src_ip and src_ip != "0.0.0.0") else get_interface_ip()
     local_port = int(PEER_STATE["port"])
 
@@ -160,7 +224,6 @@ def raw_http_request(dst_ip: str, dst_port: int, method: str, path: str,
         # ======================== SECURITY ========================
         f"{ENCRYPTED_HEADER}: 1",
         # ==========================================================
-
     ]
     if cookie:
         req_lines.append(f"Cookie: {cookie}")
@@ -171,31 +234,34 @@ def raw_http_request(dst_ip: str, dst_port: int, method: str, path: str,
         req_lines.append(f"Content-Length: {len(body_bytes)}")
     http_bytes = ("\r\n".join(req_lines) + "\r\n\r\n").encode("utf-8") + body_bytes
 
-    # with net_lock:
-    sock = None
-    conn_info = None
-    try:
-        sock = create_raw_socket()
-        conn_info = raw_connect(sock, local_ip, local_port, dst_ip, dst_port, timeout=timeout)
-        if conn_info is None:
-            return 0, {}, '{"error": "TCP handshake timeout"}'
+    target_lock = _get_target_lock(dst_ip, dst_port)
+    with target_lock:
+        sock = None
+        conn_info = None
+        try:
+            sock = create_raw_socket()
+            conn_info = raw_connect(
+                sock, local_ip, local_port, dst_ip, dst_port, timeout=timeout
+            )
+            if conn_info is None:
+                return 0, {}, '{"error": "TCP handshake timeout"}'
 
-        sent = run_conn_send(sock, conn_info, http_bytes)
-        if sent < 0:
-            return 0, {}, '{"error": "Connection broken or send timeout"}'
-        raw_resp = _recv_full_http_raw(sock, conn_info)
-    except (socket.timeout, TimeoutError):
-        return 0, {}, '{"error": "Socket timeout"}'
-    except (BrokenPipeError, ConnectionResetError, OSError) as e:
-        return 0, {}, json.dumps({"error": f"Network error: {e}"})
-    finally:
-        if conn_info is not None:
-            try:
-                close_connection(sock, conn_info)
-            except Exception as e:
-                print(f"[Peer] close_connection error: {e}")
-        if sock is not None:
-            sock.close()
+            sent = run_conn_send(sock, conn_info, http_bytes)
+            if sent < 0:
+                return 0, {}, '{"error": "Connection broken or send timeout"}'
+            raw_resp = _recv_full_http_raw(sock, conn_info)
+        except (socket.timeout, TimeoutError):
+            return 0, {}, '{"error": "Socket timeout"}'
+        except (BrokenPipeError, ConnectionResetError, OSError) as e:
+            return 0, {}, json.dumps({"error": f"Network error: {e}"})
+        finally:
+            if conn_info is not None:
+                try:
+                    close_connection(sock, conn_info)
+                except Exception as e:
+                    print(f"[Peer] close_connection error: {e}")
+            if sock is not None:
+                sock.close()
 
     if not raw_resp or b"\r\n\r\n" not in raw_resp:
         return 0, {}, ""
@@ -211,7 +277,7 @@ def raw_http_request(dst_ip: str, dst_port: int, method: str, path: str,
     for line in header_lines[1:]:
         if ":" in line:
             hk, hv = line.split(":", 1)
-            resp_headers[hk.strip().lower() ] = hv.strip()
+            resp_headers[hk.strip().lower()] = hv.strip()
     # ======================== SECURITY ========================
     if resp_headers.get(ENCRYPTED_HEADER.lower()) == "1" and resp_body:
         try:
@@ -224,7 +290,6 @@ def raw_http_request(dst_ip: str, dst_port: int, method: str, path: str,
             return 0, resp_headers, '{"error": "Failed to decrypt response"}'
     # ==========================================================
 
-    
     return status_code, resp_headers, resp_body.decode("utf-8", errors="replace")
 
 
@@ -248,14 +313,14 @@ def _is_failed(res: dict) -> bool:
     return code == 0 or code >= 400 or ("error" in res and len(res) <= 2)
 
 
-def _http_call(target_ip: str, target_port: int, method: str, path: str, payload: dict = None, timeout: float = 15.0) -> dict:
+def _http_call(target_ip: str, target_port: int, method: str, path: str, payload: dict = None, timeout: float = 8.0) -> dict:
     body_str = json.dumps(payload) if payload is not None else None
-    
+
     is_tracker = (
         target_ip == PEER_STATE["tracker_ip"]
         and int(target_port) == int(PEER_STATE["tracker_port"])
     )
-    with lock: 
+    with lock:
         send_cookie = PEER_STATE["cookie"] if is_tracker else ""
     status, resp_headers, resp_body = raw_http_request(
         target_ip,
@@ -264,8 +329,8 @@ def _http_call(target_ip: str, target_port: int, method: str, path: str, payload
         path,
         payload=body_str,
         src_ip=PEER_STATE["advertised_ip"],
-        cookie = send_cookie,
-        timeout = timeout,
+        cookie=send_cookie,
+        timeout=timeout,
     )
     if is_tracker:
         if "set-cookie" in resp_headers:
@@ -355,7 +420,6 @@ def login(headers="guest", body="anonymous"):
         code = r1.get("_http_status") or 401
         return code, _json_bytes({"error": r1.get("error", "Tracker login failed")})
 
-    time.sleep(0.1)
     r2 = _http_call(
         PEER_STATE["tracker_ip"], PEER_STATE["tracker_port"],
         "POST", "/submit-info",
@@ -368,7 +432,6 @@ def login(headers="guest", body="anonymous"):
     if _is_failed(r2):
         code = r2.get("_http_status") or 400
         return code, _json_bytes({"error": r2.get("error", "Submit info failed")})
-
 
     with lock:
         PEER_STATE["username"] = username
@@ -432,11 +495,10 @@ def create_or_join_channel(headers="guest", body="anonymous"):
         channel_messages.setdefault(channel, [])
         unread_counts.setdefault(channel, 0)
 
-
     return _json_bytes({"channel": channel})
 
 
-#p2p
+# p2p
 
 @app.route("/connect-peer", methods=["POST"])
 @app.route("/connect-peer/", methods=["POST"])
@@ -473,6 +535,7 @@ def connect_peer(headers="guest", body="anonymous"):
 
     print(f"[Peer:{PEER_STATE['username']}] Connected P2P with {target_user} ({target_ip}:{target_port})")
     return _json_bytes({"peer": target_user})
+
 
 @app.route("/send-peer", methods=["POST"])
 @app.route("/send-peer/", methods=["POST"])
@@ -570,6 +633,8 @@ def broadcast_peer(headers="guest", body="anonymous"):
         _send_p2p_async(target["ip"], target["port"], "/send-peer", {**msg_obj, "file": p2p_file, "incoming": True})
 
     return _json_bytes({"sent_to": sent_names, "message": msg_obj})
+
+
 # ---------------------------------------------------------------------------
 # 5. Các Route phục vụ Web UI cục bộ
 # ---------------------------------------------------------------------------
@@ -601,10 +666,9 @@ def mark_read(headers="guest", body="anonymous"):
     return _json_bytes({"channel": channel})
 
 
-
 def create_peer(port: int, tracker_ip: str, tracker_port: int, interface: str = None, server_ip: str = None):
     advertised_ip = server_ip or get_interface_ip(interface)
-    
+
     PEER_STATE.update({
         "username": "",
         "logged_in": False,
