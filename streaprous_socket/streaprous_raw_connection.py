@@ -1187,18 +1187,14 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
                         # ^ Feature 3 (thêm) ^
                         now = time.time()
                         acked_bytes = pkt_ack - send_base
-                        if (pkt_ack > send_base):
-                            # ^ feature 3 (thêm) ^
-                            now = time.time()
-                            acked_bytes = pkt_ack - send_base
-                            if rtt_sample_seq is not None and pkt_ack >= rtt_sample_end:
-                                has_retrans = any (seg[2] for seq, seg in unacked_segments.items()
-                                    if seq + len(seg[0]) <= pkt_ack)
-                                if not has_retrans:
-                                    sample_rtt = max(0.001, now - rtt_sample_time)
-                                    estimated_rtt, dev_rtt, timeout_interval = update_timeout_interval(estimated_rtt, dev_rtt, sample_rtt)
-                                rtt_sample_seq = None
-                                rtt_sample_end = None
+                        if rtt_sample_seq is not None and pkt_ack >= rtt_sample_end:
+                            has_retrans = any (seg[2] for seq, seg in unacked_segments.items()
+                                if seq + len(seg[0]) <= pkt_ack)
+                            if not has_retrans:
+                                sample_rtt = max(0.001, now - rtt_sample_time)
+                                estimated_rtt, dev_rtt, timeout_interval = update_timeout_interval(estimated_rtt, dev_rtt, sample_rtt)
+                            rtt_sample_seq = None
+                            rtt_sample_end = None
                         # ----
                         send_base = pkt_ack
                         if next_seq < send_base:
