@@ -1236,7 +1236,7 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
                                     window_size=rwnd,
                                     last_activity=time.time()
                                 )
-                        if pkt_window == old_rwnd and rwnd > 0:      
+                        if pkt_window <= old_rwnd and rwnd > 0:      
                             dup_ack_count += 1
                             if dup_ack_count == 3 and send_base in unacked_segments:
                               # ^ Feature 3 ^
